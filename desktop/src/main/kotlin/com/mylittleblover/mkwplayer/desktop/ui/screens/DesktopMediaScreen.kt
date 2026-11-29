@@ -92,6 +92,7 @@ import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwBadge
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwBadgeTone
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwButtonSize
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwCard
+import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwDesktopLazyRow
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwDialog
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwDropdownItem
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwDropdownMenu
@@ -298,7 +299,7 @@ fun DesktopMediaScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // Quick Category Bar (All Categories + 6 official Android categories)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), showScrollbar = false) {
             item(key = "cat-pill-root") {
                 MkwFilterPill(
                     label = dstr("filter_all"),
@@ -507,7 +508,7 @@ fun DesktopMediaScreen(
                                 },
                             )
                             Spacer(Modifier.height(6.dp))
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), showScrollbar = false) {
                                 items(FreeRoamJukeboxCatalog.FreeRoamMode.entries, key = { it.name }) { mode ->
                                     MkwFilterPill(
                                         label = freeRoamModeLabel(strings, mode),
@@ -519,7 +520,7 @@ fun DesktopMediaScreen(
                             val stations = controller.freeRoamData?.playlists.orEmpty()
                             if (stations.isNotEmpty()) {
                                 Spacer(Modifier.height(8.dp))
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(stations, key = { it.id }) { st ->
                                         MkwCard(
                                             onClick = { controller.playFreeRoamStation(st.id) },
@@ -665,7 +666,7 @@ fun DesktopMediaScreen(
                         }
                     } else {
                         item(key = "genre-pill-strip") {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 item(key = "genre-all") {
                                     MkwFilterPill(
                                         label = str("jukebox_all_genres"),
@@ -771,7 +772,7 @@ fun DesktopMediaScreen(
                     if (selectedCategory == 2 && !isSearching) {
                         if (decades.size > 1) {
                             item(key = "era-strip") {
-                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), showScrollbar = false) {
                                     item(key = "era-all") {
                                         MkwFilterPill(
                                             label = str("jukebox_all_eras"),
@@ -793,7 +794,7 @@ fun DesktopMediaScreen(
                             }
                         }
                         item(key = "game-strip") {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 item(key = "game-all") {
                                     MkwFilterPill(
                                         label = dstr("filter_all"),

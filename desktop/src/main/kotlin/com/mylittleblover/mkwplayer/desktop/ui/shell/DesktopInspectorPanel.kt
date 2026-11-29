@@ -190,7 +190,10 @@ private fun QueueInspectorTab(
                 item(key = "cur-${cur.key}") {
                     MkwOptionRow(
                         headline = cur.title,
-                        supporting = cur.subtitle.takeIf { it.isNotBlank() },
+                        supporting = listOfNotNull(
+                            cur.subtitle.takeIf { it.isNotBlank() },
+                            cur.nativeTransitionSourceLabel?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ").takeIf { it.isNotBlank() },
                         selected = true,
                         onClick = {},
                         trailing = {
@@ -234,7 +237,10 @@ private fun QueueInspectorTab(
                 items(queueSnap.upNext.take(40), key = { "up-${it.key}" }) { entry ->
                     MkwOptionRow(
                         headline = entry.title,
-                        supporting = entry.subtitle.takeIf { it.isNotBlank() },
+                        supporting = listOfNotNull(
+                            entry.subtitle.takeIf { it.isNotBlank() },
+                            entry.nativeTransitionSourceLabel?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ").takeIf { it.isNotBlank() },
                         onClick = { onJump(entry.key) },
                         trailing = {
                             Text(

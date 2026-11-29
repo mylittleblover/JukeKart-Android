@@ -64,6 +64,7 @@ import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwBadge
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwBadgeTone
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwButtonSize
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwCard
+import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwDesktopLazyRow
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwIconButton
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwIconButtonTone
 import com.mylittleblover.mkwplayer.desktop.ui.kit.MkwKitTokens
@@ -217,7 +218,7 @@ fun DesktopHomeScreen(
                 )
             }
             item(key = "home-daily-row") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     items(dailyRecs.take(6), key = { it.id }) { rec ->
                         val idx = dailyRecs.indexOf(rec)
                         HomeDailyHeroCard(
@@ -412,7 +413,7 @@ fun DesktopHomeScreen(
                 MkwSectionHeader(title = str("discovery_recent"))
             }
             item(key = "home-recent-row") {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                MkwDesktopLazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(visibleRecent, key = { "recent:$it" }) { code ->
                         val favKey = "course:$code"
                         val isFav = favKey in favorites || code in favorites

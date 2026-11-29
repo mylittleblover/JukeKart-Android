@@ -806,11 +806,15 @@ fun DesktopRouteDetailScreen(
                                         !edge.musicEnabled -> str("route_edge_music_muted")
                                         overrideTitle != null -> str("route_edge_music_override", overrideTitle)
                                         roadRuleMode == RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT && !pureFreeRoam.enabled ->
-                                            str("route_edge_music_knockout_direct")
+                                            "${str("route_edge_music_knockout_direct")} · ${str("route_handover_outro_next_pre")}"
                                         else -> str("route_edge_music_auto")
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MkwKitTokens.Palette.inkSecondary,
+                                    color = if (roadRuleMode == RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT && !pureFreeRoam.enabled && overrideTitle == null && edge.musicEnabled) {
+                                        MkwKitTokens.Palette.crimson
+                                    } else {
+                                        MkwKitTokens.Palette.inkSecondary
+                                    },
                                 )
                             }
                             MkwGhostButton(

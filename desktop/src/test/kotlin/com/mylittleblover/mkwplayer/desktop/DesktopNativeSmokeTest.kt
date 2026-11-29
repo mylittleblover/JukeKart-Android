@@ -1,8 +1,21 @@
 package com.mylittleblover.mkwplayer.desktop
 
 import com.mylittleblover.mkwplayer.audio.AudioEngine
+import com.mylittleblover.mkwplayer.interactive.CourseFlowRecipeBuilder
+import com.mylittleblover.mkwplayer.interactive.CourseMedleyCatalog
+import com.mylittleblover.mkwplayer.interactive.CourseMedleyChainCompiler
+import com.mylittleblover.mkwplayer.interactive.FinalLapFanfareCompiler
 import com.mylittleblover.mkwplayer.interactive.InteractiveAudioIdentities
+import com.mylittleblover.mkwplayer.interactive.MinfCatalog
+import com.mylittleblover.mkwplayer.library.MapAnchors
+import com.mylittleblover.mkwplayer.library.PresetRefs
 import com.mylittleblover.mkwplayer.pack.PackManifest
+import com.mylittleblover.mkwplayer.player.LinearHandoverPlanner
+import com.mylittleblover.mkwplayer.player.LinearQueue
+import com.mylittleblover.mkwplayer.routes.OfficialRouteCatalog
+import com.mylittleblover.mkwplayer.routes.OfficialRouteKind
+import com.mylittleblover.mkwplayer.routes.RoadJukeboxCatalog
+import com.mylittleblover.mkwplayer.ui.home.ExtraMusicCatalog
 import com.mylittleblover.player2.platform.audio.DesktopNativeBridge
 import com.mylittleblover.player2.platform.audio.NativeAudioLibrary
 import org.junit.Assert.assertEquals
@@ -148,6 +161,113 @@ class DesktopNativeSmokeTest {
                         zip.getEntry("audio/${primary!!.primary.sha256}"),
                     )
                 }
+
+                // 4) Verify Knockout Tour (golden_rally) 6-stop Outro_ToNextPre chain resolves, chains all 6 stops,
+                //    compiles via CourseMedleyChainCompiler, and renders audible PCM in native AudioEngine!
+                val cl = DesktopNativeSmokeTest::class.java.classLoader
+                val minf = MinfCatalog.parse(cl.getResourceAsStream("interactive_minf.json")!!.bufferedReader().use { it.readText() })
+                val medleys = CourseMedleyCatalog.parse(cl.getResourceAsStream("course_medley_catalog.json")!!.bufferedReader().use { it.readText() })
+                val anchors = requireNotNull(
+                    MapAnchors.parse(cl.getResourceAsStream("map_anchors.json")!!.bufferedReader().use { it.readText() }),
+                )
+                val routes = requireNotNull(
+                    OfficialRouteCatalog.parse(
+                        cl.getResourceAsStream("official_routes.json")!!.bufferedReader().use { it.readText() },
+                        anchors.stages.map { it.code }.toSet(),
+                    ),
+                )
+                val extra = ExtraMusicCatalog.loadCached {
+                    cl.getResourceAsStream("extra_music_catalog.json")!!.bufferedReader().use { it.readText() }
+                }
+                val goldenRally = requireNotNull(routes.routes.firstOrNull { it.id == "golden_rally" })
+                assertEquals(OfficialRouteKind.RALLY, goldenRally.kind)
+                assertEquals(6, goldenRally.stops.size)
+                assertEquals("opening_knockout", ExtraMusicCatalog.openingIdForOfficialRoute(goldenRally.id, goldenRally.kind))
+
+                // Extract audio files needed for golden_rally stops to tempDir/audio/
+                val rallyPackDir = File(tempDir, "rally-pack").apply { mkdirs() }
+                val rallyAudioDir = File(rallyPackDir, "audio").apply { mkdirs() }
+                val neededDigests = linkedSetOf<String>()
+                for ((idx, stop) in goldenRally.stops.withIndex()) {
+                    val code = stop.stageCode.removeSuffix("_00")
+                    val forCourse = medleys.forCourse(code)
+                    val variant = RoadJukeboxCatalog.resolveSuiteVariantForStop(
+                        officialKind = OfficialRouteKind.RALLY,
+                        suiteMode = RoadJukeboxCatalog.RouteSuiteMode.GAME_SUITE,
+                        stopIndex = idx,
+                        stopCount = goldenRally.stops.size,
+                        stageCode = code,
+                        roadRuleMode = RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT,
+                        availableVariants = forCourse.map { it.normalizedSuiteVariant }.toSet(),
+                    )
+                    val medley = forCourse.firstOrNull { it.normalizedSuiteVariant.equals(variant, true) } ?: forCourse.first()
+                    for (stem in medley.uniqueStems) {
+                        val sha = if (stem.equals("BGM_Seq_FinalLapFF", true)) FinalLapFanfareCompiler.SHA256
+                        else idents.digestForFileName("$stem.bwav") ?: extra.digestForStem(stem)
+                        if (sha != null) neededDigests += sha
+                    }
+                }
+                for (sha in neededDigests) {
+                    val entry = zip.getEntry("audio/$sha") ?: continue
+                    val out = File(rallyAudioDir, sha)
+                    zip.getInputStream(entry).use { input -> out.outputStream().use { input.copyTo(it) } }
+                }
+
+                val resolver = CourseFlowRecipeBuilder.packSourceResolver(manifest, idents, rallyPackDir, extra)
+                val rallyQueueEntries = goldenRally.stops.mapIndexed { idx, stop ->
+                    val code = stop.stageCode.removeSuffix("_00")
+                    val forCourse = medleys.forCourse(code)
+                    val variant = RoadJukeboxCatalog.resolveSuiteVariantForStop(
+                        officialKind = OfficialRouteKind.RALLY,
+                        suiteMode = RoadJukeboxCatalog.RouteSuiteMode.GAME_SUITE,
+                        stopIndex = idx,
+                        stopCount = goldenRally.stops.size,
+                        stageCode = code,
+                        roadRuleMode = RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT,
+                        availableVariants = forCourse.map { it.normalizedSuiteVariant }.toSet(),
+                    )
+                    val resolved = requireNotNull(
+                        CourseFlowRecipeBuilder.resolvePresetRef(
+                            courseCode = code,
+                            presetRef = PresetRefs.forSuiteVariant(variant),
+                            userPresets = emptyList(),
+                            minf = minf,
+                            medleyCatalog = medleys,
+                            resolver = resolver,
+                        ),
+                    ) { "Failed to resolve golden_rally stop $idx ($code)" }
+                    if (idx < goldenRally.stops.lastIndex) {
+                        assertNotNull("Expected MINF Outro_ToNextPre handover frame for rally stop $idx ($code)", resolved.outroHandoverFrame)
+                    }
+                    LinearQueue.Entry(
+                        key = "rally:stop:$idx:$code",
+                        title = code,
+                        subtitle = "Golden Rally",
+                        durationMs = resolved.medley.durationMs,
+                        courseCode = code,
+                        nativeTransitionEnabled = true,
+                        courseMedley = resolved,
+                    )
+                }
+
+                val chained = LinearHandoverPlanner.collectChainEntries(rallyQueueEntries.first(), rallyQueueEntries.drop(1))
+                assertEquals("All 6 Golden Rally stops must chain natively via Outro_ToNextPre", 6, chained.size)
+
+                val filesByStem = linkedMapOf<String, File>()
+                for (e in chained) {
+                    for ((stem, sha) in e.courseMedley!!.stemDigests) {
+                        val f = File(rallyAudioDir, sha)
+                        if (f.isFile) filesByStem[stem] = f
+                    }
+                }
+                val chain = CourseMedleyChainCompiler.compileChainFromFiles(
+                    chained.map { it.key to it.courseMedley!! },
+                    filesByStem,
+                )
+                assertEquals("Expected 6 SegmentWindows in compiled Golden Rally chain", 6, chain.windows.size)
+                assertEquals("Expected 5 Outro_ToNextPre autoAdvance transitions (100->105)", 5, chain.autoAdvance.size)
+                assertEquals(mapOf(100 to 101, 101 to 102, 102 to 103, 103 to 104, 104 to 105), chain.autoAdvance)
+                println("Golden Rally Outro_ToNextPre chain verified: 6 stops, 5 native handover boundaries!")
             }
         } finally {
             tempDir.deleteRecursively()

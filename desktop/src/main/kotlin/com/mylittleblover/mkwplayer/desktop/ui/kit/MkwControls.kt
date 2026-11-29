@@ -8,11 +8,15 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.HorizontalScrollbar
+import androidx.compose.foundation.ScrollbarStyle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -20,6 +24,7 @@ import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,6 +33,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
@@ -35,6 +45,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -45,6 +58,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -77,6 +92,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -874,6 +890,151 @@ fun MkwSlider(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Desktop-native horizontal [LazyRow] that actually works effortlessly with a PC mouse:
+ * 1. Vertical or horizontal mouse wheel scrolls the row horizontally (consuming the wheel while
+ *    the row can move so the outer vertical list stays still).
+ * 2. Left-click horizontal mouse drag pans smoothly 1:1 without breaking item clicks.
+ * 3. Subtle frosted left/right chevron buttons appear on overflow for one-click paging.
+ * 4. A slim MkwKit [HorizontalScrollbar] appears underneath whenever the strip overflows.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun MkwDesktopLazyRow(
+    modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(8.dp),
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    showScrollbar: Boolean = true,
+    showEdgeArrows: Boolean = true,
+    content: LazyListScope.() -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val canBack = state.canScrollBackward
+    val canFwd = state.canScrollForward
+    val overflows = canBack || canFwd
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            LazyRow(
+                state = state,
+                horizontalArrangement = horizontalArrangement,
+                contentPadding = contentPadding,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onPointerEvent(PointerEventType.Scroll) { evt ->
+                        val change = evt.changes.firstOrNull() ?: return@onPointerEvent
+                        val rawDelta = if (abs(change.scrollDelta.x) > 0.01f) change.scrollDelta.x else change.scrollDelta.y
+                        if (rawDelta != 0f) {
+                            val canMove = (rawDelta > 0f && state.canScrollForward) || (rawDelta < 0f && state.canScrollBackward)
+                            if (canMove) {
+                                change.consume()
+                                scope.launch { state.scrollBy(rawDelta * 76f) }
+                            }
+                        }
+                    }
+                    .pointerInput(state) {
+                        detectHorizontalDragGestures { change, dragAmount ->
+                            if (abs(dragAmount) > 0.5f && (state.canScrollForward || state.canScrollBackward)) {
+                                change.consume()
+                                state.dispatchRawDelta(-dragAmount)
+                            }
+                        }
+                    },
+                content = content,
+            )
+
+            if (showEdgeArrows && canBack) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(MkwKitTokens.Palette.ground, MkwKitTokens.Palette.ground.copy(alpha = 0f)),
+                            ),
+                        )
+                        .padding(end = 10.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MkwKitTokens.Palette.ground.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, MkwKitTokens.Palette.hairline),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable { scope.launch { state.animateScrollBy(-300f) } },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronLeft,
+                                contentDescription = null,
+                                tint = MkwKitTokens.Palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showEdgeArrows && canFwd) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(MkwKitTokens.Palette.ground.copy(alpha = 0f), MkwKitTokens.Palette.ground),
+                            ),
+                        )
+                        .padding(start = 10.dp),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MkwKitTokens.Palette.ground.copy(alpha = 0.96f),
+                        border = BorderStroke(1.dp, MkwKitTokens.Palette.hairline),
+                        shadowElevation = 2.dp,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .pointerHoverIcon(PointerIcon.Hand)
+                            .clickable { scope.launch { state.animateScrollBy(300f) } },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.ChevronRight,
+                                contentDescription = null,
+                                tint = MkwKitTokens.Palette.ink,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (showScrollbar && overflows) {
+            HorizontalScrollbar(
+                adapter = rememberScrollbarAdapter(state),
+                style = ScrollbarStyle(
+                    minimalHeight = 28.dp,
+                    thickness = 5.dp,
+                    shape = CircleShape,
+                    hoverDurationMillis = 150,
+                    unhoverColor = MkwKitTokens.Palette.outlineInk.copy(alpha = 0.42f),
+                    hoverColor = MkwKitTokens.Palette.crimson.copy(alpha = 0.75f),
+                ),
+                modifier = Modifier.fillMaxWidth().height(6.dp),
+            )
         }
     }
 }

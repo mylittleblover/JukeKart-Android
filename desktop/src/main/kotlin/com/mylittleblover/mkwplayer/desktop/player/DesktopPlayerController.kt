@@ -23,6 +23,7 @@ import com.mylittleblover.mkwplayer.desktop.ui.kit.suiteVariantLabel
 import com.mylittleblover.mkwplayer.graph.MusicGraphBuilder
 import com.mylittleblover.mkwplayer.interactive.CourseFlowRecipeBuilder
 import com.mylittleblover.mkwplayer.interactive.CourseMedleyCatalog
+import com.mylittleblover.mkwplayer.interactive.CourseMedleyChainCompiler
 import com.mylittleblover.mkwplayer.interactive.CourseMedleyCompiler
 import com.mylittleblover.mkwplayer.interactive.ExtraInteractiveCompilers
 import com.mylittleblover.mkwplayer.interactive.ExtraMedleyCatalog
@@ -45,6 +46,7 @@ import com.mylittleblover.mkwplayer.library.MapAnchors
 import com.mylittleblover.mkwplayer.library.PlaylistConstants
 import com.mylittleblover.mkwplayer.library.PlaylistEntryConfig
 import com.mylittleblover.mkwplayer.library.PlaylistItemRef
+import com.mylittleblover.mkwplayer.library.PresetRefs
 import com.mylittleblover.mkwplayer.library.RecommendationCandidate
 import com.mylittleblover.mkwplayer.library.RecommendationKind
 import com.mylittleblover.mkwplayer.library.StageConnections
@@ -58,10 +60,12 @@ import com.mylittleblover.mkwplayer.pack.PackPlayback
 import com.mylittleblover.mkwplayer.pack.StreamingPackInstaller
 import com.mylittleblover.mkwplayer.player.InteractiveTimedAction
 import com.mylittleblover.mkwplayer.player.InteractiveTimerState
+import com.mylittleblover.mkwplayer.player.LinearHandoverPlanner
 import com.mylittleblover.mkwplayer.player.LinearQueue
 import com.mylittleblover.mkwplayer.player.LinearSessionStore
 import com.mylittleblover.mkwplayer.player.PlaybackSession
 import com.mylittleblover.mkwplayer.player.PlaybackTimers
+import com.mylittleblover.mkwplayer.player.SleepTimerMode
 import com.mylittleblover.mkwplayer.player.SleepTimerState
 import com.mylittleblover.mkwplayer.routes.CustomRoute
 import com.mylittleblover.mkwplayer.routes.CustomRouteEdgeConfig
@@ -86,6 +90,7 @@ import com.mylittleblover.player2.platform.audio.DesktopNativeBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -473,6 +478,59 @@ class DesktopPlayerController(
 
     private var pollJob: Job? = null
 
+    private data class PreparedNextEntry(
+        val entryKey: String,
+        val chainKeys: List<String>,
+        val singleLoop: Boolean,
+        val loopConfig: NonInteractiveLoopConfig,
+        val prepared: PlaybackSession.Prepared,
+        val totalFrames: Long,
+        val baseFrames: Long,
+        val sampleRate: Int,
+        val hasLoopPoints: Boolean = false,
+        val loopStart: Long = -1L,
+        val loopEnd: Long = -1L,
+        val chainWindows: List<CourseMedleyChainCompiler.SegmentWindow> = emptyList(),
+    )
+
+    @Volatile
+    private var activeChainWindows: List<CourseMedleyChainCompiler.SegmentWindow> = emptyList()
+
+    @Volatile
+    private var activeChainIndex: Int = 0
+
+    @Volatile
+    private var activeBaseFrames: Long = 0L
+
+    @Volatile
+    private var activeHasLoopPoints: Boolean = false
+
+    @Volatile
+    private var activeLoopStart: Long = -1L
+
+    @Volatile
+    private var activeLoopEnd: Long = -1L
+
+    @Volatile
+    private var linearInterTrackGapMs: Long = 0L
+
+    @Volatile
+    private var dynamicNextSupplier: (() -> LinearQueue.Entry?)? = null
+
+    @Volatile
+    private var dynamicTargetBuffer: Int = 12
+
+    @Volatile
+    private var isFreeRoamRadioSession: Boolean = false
+
+    private val preloadGen = AtomicLong(0L)
+    private var preloadJob: Job? = null
+    private var gapJob: Job? = null
+    private var pureFreeRoamDurationJob: Job? = null
+
+    @Volatile
+    private var preparedNext: PreparedNextEntry? = null
+
     val isSpecialCupEffectivelyUnlocked: Boolean
         get() = when (_unlockTestMode.value) {
             UnlockTestMode.FORCE_UNLOCKED -> true
@@ -532,6 +590,23 @@ class DesktopPlayerController(
         session.onLinearCompleted = {
             handleNaturalTrackEnd()
         }
+        session.onLinearSegmentAdvanced = { segId, _ ->
+            handleChainSegmentAdvanced(segId)
+        }
+        session.onLinearSeek = { frame ->
+            seekLinearLocalFrame(frame)
+        }
+        session.onSkipNext = {
+            skipNext()
+            true
+        }
+        session.onSkipPrevious = {
+            skipPrevious()
+            true
+        }
+        session.canSkipQueue = {
+            queue.snapshot().hasQueue || queue.snapshot().current != null
+        }
 
         startPollingLoop()
     }
@@ -583,11 +658,16 @@ class DesktopPlayerController(
             _spectrumBars.value = FloatArray(24)
         }
 
-        // Linear A-B loop enforcement
+        // Linear A-B loop enforcement (polling fallback ONLY for compiled graphs/chains; standalone BWAVs loop natively!)
         val abStart = _abLoopStartFrame.value
         val abEnd = _abLoopEndFrame.value
-        if (st.linear && st.playing && abStart != null && abEnd != null && abEnd > abStart && st.positionFrames >= abEnd) {
-            scope.launch(Dispatchers.IO) { session.seek(abStart) }
+        val currentQueueEntry = queue.snapshot().current
+        if (st.linear && st.playing && !session.isSeeking &&
+            abStart != null && abEnd != null && abEnd > abStart &&
+            !supportsNativeAbLoop(currentQueueEntry) &&
+            st.positionFrames >= abEnd
+        ) {
+            seekLinearLocalFrame(abStart)
         }
 
         val posMs = EngineSnapshot.framesToMillis(st.positionFrames, st.sampleRate)
@@ -666,17 +746,42 @@ class DesktopPlayerController(
             stopPlayback()
             return false
         }
+        val activeEntry = queue.snapshot().current
+        val aFrame = _abLoopStartFrame.value
+        val bFrame = _abLoopEndFrame.value
+        if (activeEntry != null && aFrame != null && bFrame != null && bFrame > aFrame) {
+            openLinearEntry(activeEntry, initialSeekFrames = aFrame, allowChaining = false, flushOutput = false)
+            return true
+        }
+        topUpDynamicQueueIfNeeded()
         val step = queue.onNaturalEnd()
         return when (step) {
             is LinearQueue.StepResult.Play -> {
-                openLinearEntry(step.entry)
+                clearAbLoop()
+                topUpDynamicQueueIfNeeded()
+                val gapMs = linearInterTrackGapMs
+                if (gapMs > 0L) {
+                    val gapReq = interactiveRequestGen.incrementAndGet()
+                    gapJob?.cancel()
+                    _queueSnapshot.value = queue.snapshot()
+                    gapJob = scope.launch {
+                        delay(gapMs)
+                        if (!isActive || gapReq != interactiveRequestGen.get()) return@launch
+                        openLinearEntry(step.entry, flushOutput = false)
+                    }
+                } else {
+                    openLinearEntry(step.entry, flushOutput = false)
+                }
                 true
             }
             is LinearQueue.StepResult.RestartCurrent -> {
-                queue.snapshot().current?.let { openLinearEntry(it) }
+                queue.snapshot().current?.let { openLinearEntry(it, flushOutput = false) }
                 true
             }
             is LinearQueue.StepResult.Ended -> {
+                clearAbLoop()
+                activeChainWindows = emptyList()
+                activeChainIndex = 0
                 _queueSnapshot.value = queue.snapshot()
                 false
             }
@@ -1241,8 +1346,7 @@ class DesktopPlayerController(
             activeSubtitle = _strings.value.get("interactive_title")
             activeArtworkCandidates = DesktopArtworkCache.courseCoverCandidates(clean)
             clearAbLoop()
-            queue.clear()
-            _queueSnapshot.value = queue.snapshot()
+            yieldLinearSessionForInteractive()
 
             if (autoStart) {
                 commitAndStartInteractivePlan(plan, bytesMap, title, reqId)
@@ -1316,8 +1420,7 @@ class DesktopPlayerController(
             activeSubtitle = _strings.value.get("discovery_other")
             activeArtworkCandidates = listOfNotNull(item.artwork, "album.webp")
             clearAbLoop()
-            queue.clear()
-            _queueSnapshot.value = queue.snapshot()
+            yieldLinearSessionForInteractive()
 
             if (autoStart) {
                 commitAndStartInteractivePlan(plan, byPath, title, reqId)
@@ -1399,8 +1502,7 @@ class DesktopPlayerController(
             activeSubtitle = _strings.value.get(if (isBattle) "discovery_battle" else "discovery_vs_sfc")
             activeArtworkCandidates = listOfNotNull(track.artwork, "album.webp")
             clearAbLoop()
-            queue.clear()
-            _queueSnapshot.value = queue.snapshot()
+            yieldLinearSessionForInteractive()
 
             if (autoStart) {
                 commitAndStartInteractivePlan(plan, byPath, title, reqId)
@@ -1807,6 +1909,32 @@ class DesktopPlayerController(
         _statusBanner.value = _strings.value.get("jukebox_added_next")
     }
 
+    private fun buildJukeboxQueueEntry(
+        item: JukeboxCatalog.TrackItem,
+        gameName: String,
+        subtitleOverride: String? = null,
+        uniqueKeyPrefix: String? = null,
+    ): LinearQueue.Entry {
+        val lang = _strings.value.languageTag
+        val artName = item.ostIndex?.let { "t_%03d.webp".format(java.util.Locale.ROOT, it) }
+            ?: extraMusicCatalog.jukeboxGameArtwork[item.gameId]
+        val baseKey = item.track.key
+        return LinearQueue.Entry(
+            key = if (uniqueKeyPrefix != null) "$uniqueKeyPrefix:$baseKey" else baseKey,
+            title = item.displayTitle(lang),
+            subtitle = subtitleOverride ?: gameName,
+            gameId = item.gameId,
+            gameTitle = gameName,
+            arrangement = item.localizedArrangement(lang),
+            ostIndex = item.ostIndex,
+            durationMs = item.durationMs,
+            artworkName = artName,
+            assetSha256 = item.track.primary.sha256,
+            sourceType = LinearSessionStore.SourceType.JUKEBOX,
+            sourceTrackKey = baseKey,
+        )
+    }
+
     fun playFreeRoamMode(mode: FreeRoamJukeboxCatalog.FreeRoamMode) {
         _freeRoamMode.value = mode
         val eng = freeRoamEngine ?: return
@@ -1815,13 +1943,43 @@ class DesktopPlayerController(
             _statusBanner.value = _strings.value.desktop("status_need_pack")
             return
         }
-        val pickedCodes = eng.drawFreeRoamSequence(mode, count = 48, availableCodes = byCode.keys)
-        val items = pickedCodes.mapNotNull { byCode[it] }
-        if (items.isEmpty()) {
+        val gamesById = _jukeboxCatalog.value.games.associateBy { it.id }
+        val lang = _strings.value.languageTag
+        val seq = AtomicLong(0L)
+        val supplier: () -> LinearQueue.Entry? = {
+            val picked = eng.pickNextFreeRoam(mode, byCode.keys)
+            val item = picked?.let { byCode[it] }
+            item?.let {
+                val gName = gamesById[it.gameId]?.localizedName(lang) ?: it.gameId
+                buildJukeboxQueueEntry(it, gName, uniqueKeyPrefix = "freeroam:${mode.name}:${seq.incrementAndGet()}")
+            }
+        }
+        val gapMs = freeRoamData?.settings?.freeRunIntervalMs ?: 1_500L
+        if (isFreeRoamRadioSession && session.state.value.linear && session.state.value.active) {
+            // 1:1 Android: switch Free Roam station seamlessly without cutting the active song.
+            dynamicNextSupplier = supplier
+            dynamicTargetBuffer = 12
+            linearInterTrackGapMs = gapMs
+            queue.clearUpcoming()
+            topUpDynamicQueueIfNeeded()
+            invalidatePreload()
+            refreshPreloadIfNeeded()
+            _queueSnapshot.value = queue.snapshot()
+            return
+        }
+        val initial = (0 until 12).mapNotNull { supplier() }
+        if (initial.isEmpty()) {
             _statusBanner.value = _strings.value.get("player_err_nothing_playable")
             return
         }
-        playJukeboxTracks(items, 0)
+        startLinearQueue(
+            entries = initial,
+            startIndex = 0,
+            interTrackGapMs = gapMs,
+            dynamicSupplier = supplier,
+            targetBuffer = 12,
+            freeRoamRadio = true,
+        )
     }
 
     fun playFreeRoamStation(playlistId: String) {
@@ -1840,18 +1998,41 @@ class DesktopPlayerController(
             FreeRoamJukeboxCatalog.PLAYLIST_RACE_NIGHT -> FreeRoamJukeboxCatalog.FreeRoamMode.ONLINE_NIGHT
             else -> null
         }
-        val pickedCodes = if (mode != null) {
-            eng.drawFreeRoamSequence(mode, count = 48, availableCodes = byCode.keys)
-        } else {
-            val pl = freeRoamData?.playlists?.firstOrNull { it.id == playlistId }
-            pl?.slots?.distinct()?.filter { it in byCode }?.shuffled()?.take(48).orEmpty()
+        if (mode != null) {
+            playFreeRoamMode(mode)
+            return
         }
-        val items = pickedCodes.mapNotNull { byCode[it] }
-        if (items.isEmpty()) {
+        val pl = freeRoamData?.playlists?.firstOrNull { it.id == playlistId } ?: return
+        val pool = pl.slots.filter { it in byCode }
+        if (pool.isEmpty()) {
             _statusBanner.value = _strings.value.get("player_err_nothing_playable")
             return
         }
-        playJukeboxTracks(items, 0)
+        val gamesById = _jukeboxCatalog.value.games.associateBy { it.id }
+        val lang = _strings.value.languageTag
+        val seq = AtomicLong(0L)
+        val supplier: () -> LinearQueue.Entry? = {
+            val code = pool.randomOrNull()
+            val item = code?.let { byCode[it] }
+            item?.let {
+                val gName = gamesById[it.gameId]?.localizedName(lang) ?: it.gameId
+                buildJukeboxQueueEntry(it, gName, uniqueKeyPrefix = "station:$playlistId:${seq.incrementAndGet()}")
+            }
+        }
+        val gapMs = freeRoamData?.settings?.freeRunIntervalMs ?: 1_500L
+        val initial = (0 until 12).mapNotNull { supplier() }
+        if (initial.isEmpty()) {
+            _statusBanner.value = _strings.value.get("player_err_nothing_playable")
+            return
+        }
+        startLinearQueue(
+            entries = initial,
+            startIndex = 0,
+            interTrackGapMs = gapMs,
+            dynamicSupplier = supplier,
+            targetBuffer = 12,
+            freeRoamRadio = true,
+        )
     }
 
     fun playExtraMusicItem(
@@ -1934,9 +2115,11 @@ class DesktopPlayerController(
         routeSuiteMode: RoadJukeboxCatalog.RouteSuiteMode = RoadJukeboxCatalog.RouteSuiteMode.GAME_SUITE,
         pureFreeRoamConfig: RoadJukeboxCatalog.PureFreeRoamConfig = RoadJukeboxCatalog.PureFreeRoamConfig(),
         officialKind: OfficialRouteKind? = null,
+        officialRouteId: String? = null,
         stopPresetIds: List<String?> = emptyList(),
     ) {
         if (stops.isEmpty()) return
+        val dir = _activePackDir.value
         val catalog = _jukeboxCatalog.value
         val byCode = catalog.allItems.map { it.first }.mapNotNull { t -> t.jukeboxCode?.let { it to t } }.toMap()
         val byKey = catalog.allItems.map { it.first }.associateBy { it.track.key }
@@ -1944,11 +2127,141 @@ class DesktopPlayerController(
         val presetsById = _coursePresets.value.associateBy { it.id }
         val pureFreeRoam = pureFreeRoamConfig.enabled
         val useGameFreeRoamPool = pureFreeRoam && pureFreeRoamConfig.trackPool == RoadJukeboxCatalog.PureFreeRoamTrackPool.GAME_FREE_ROAM
+        val effectiveRule = if (roadRuleMode == RoadJukeboxCatalog.RoadMusicRuleMode.AUTO && officialKind == OfficialRouteKind.RALLY) {
+            RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT
+        } else {
+            roadRuleMode
+        }
+        fun edgeHasExplicitOverride(edgeIdx: Int): Boolean {
+            val cfg = edgeConfigs.getOrNull(edgeIdx) ?: return false
+            return cfg.musicEnabled && !cfg.selectedJukeboxKey.isNullOrBlank()
+        }
+        val gapMs = freeRoamData?.settings?.freeRunIntervalMs ?: 1_500L
+
+        // 1:1 Android Pure Free Roam DURATION mode: stream road music per leg and switch legs by configured duration
+        if (pureFreeRoam && pureFreeRoamConfig.controlMode == RoadJukeboxCatalog.PureFreeRoamControlMode.DURATION && stops.size >= 2 && byCode.isNotEmpty()) {
+            val legs = (0 until stops.lastIndex).map { idx ->
+                val from = stops[idx].removeSuffix("_00")
+                val to = stops[idx + 1].removeSuffix("_00")
+                val cfg = edgeConfigs.getOrNull(idx)
+                val durationMs = ((cfg?.freeRoamDurationMinutesOverride ?: pureFreeRoamConfig.defaultMinutesPerLeg).coerceIn(1, 120)) * 60_000L
+                Triple(from to to, cfg, durationMs)
+            }
+            val seq = AtomicLong(0L)
+            fun pickForLeg(legIdx: Int): LinearQueue.Entry? {
+                val (pair, cfg, _) = legs.getOrNull(legIdx) ?: return null
+                val (prev, next) = pair
+                val overrideItem = cfg?.selectedJukeboxKey?.let { key ->
+                    byKey[key] ?: byKey[key.removePrefix(PlaylistItemRef.PREFIX_JUKEBOX)]
+                }
+                val roadItem = overrideItem ?: run {
+                    val roadCode = when {
+                        useGameFreeRoamPool -> freeRoamEngine?.pickNextFreeRoam(pureFreeRoamConfig.freeRoamMode, byCode.keys)
+                        effectiveRule == RoadJukeboxCatalog.RoadMusicRuleMode.VS_NIGHT ->
+                            freeRoamEngine?.pickNextFreeRoam(FreeRoamJukeboxCatalog.FreeRoamMode.ONLINE_NIGHT, byCode.keys)
+                        else -> {
+                            val cands = roadPool?.candidatesFor(prev, next).orEmpty().filter { it in byCode }
+                            if (cands.isNotEmpty()) freeRoamEngine?.pickGrandPrixEdgeSong(cands) ?: cands.random()
+                            else freeRoamEngine?.pickNextFreeRoam(FreeRoamJukeboxCatalog.FreeRoamMode.AUTO_CLOCK, byCode.keys)
+                        }
+                    }
+                    roadCode?.let { byCode[it] }
+                } ?: return null
+                val sub = "${_strings.value.localizedName(prev)} → ${_strings.value.localizedName(next)}"
+                return buildJukeboxQueueEntry(roadItem, sub, subtitleOverride = sub, uniqueKeyPrefix = "pfr-dur:$legIdx:${seq.incrementAndGet()}")
+            }
+            var activeLegIdx = 0
+            val firstEntry = pickForLeg(0)
+            if (firstEntry == null) {
+                _statusBanner.value = _strings.value.get("route_cannot_play")
+                return
+            }
+            val supplier: () -> LinearQueue.Entry? = { pickForLeg(activeLegIdx) }
+            queue.setRepeatMode(if (loopWholeRoute) LinearQueue.RepeatMode.LIST else LinearQueue.RepeatMode.OFF)
+            startLinearQueue(
+                entries = listOf(firstEntry),
+                startIndex = 0,
+                interTrackGapMs = gapMs,
+                dynamicSupplier = supplier,
+                targetBuffer = 2,
+            )
+            val routeGen = interactiveRequestGen.get()
+            pureFreeRoamDurationJob?.cancel()
+            pureFreeRoamDurationJob = scope.launch {
+                var legElapsedMs = 0L
+                var lastWallMs = System.currentTimeMillis()
+                while (isActive) {
+                    delay(500L)
+                    if (routeGen != interactiveRequestGen.get() && !session.state.value.linear) break
+                    val nowWall = System.currentTimeMillis()
+                    val delta = (nowWall - lastWallMs).coerceIn(0L, 2_000L)
+                    lastWallMs = nowWall
+                    if (!session.state.value.playing) continue
+                    legElapsedMs += delta
+                    val legDuration = legs.getOrNull(activeLegIdx)?.third ?: break
+                    if (legElapsedMs >= legDuration) {
+                        legElapsedMs = 0L
+                        val nextIdx = activeLegIdx + 1
+                        if (nextIdx < legs.size) {
+                            activeLegIdx = nextIdx
+                            pickForLeg(activeLegIdx)?.let { nextEntry ->
+                                enqueuePlayNext(nextEntry)
+                                skipNext()
+                            }
+                        } else if (loopWholeRoute) {
+                            activeLegIdx = 0
+                            pickForLeg(0)?.let { nextEntry ->
+                                enqueuePlayNext(nextEntry)
+                                skipNext()
+                            }
+                        } else {
+                            stopPlayback()
+                            break
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         val entries = mutableListOf<LinearQueue.Entry>()
+        val handoverLabel = _strings.value.get("route_handover_outro_next_pre")
+
+        // 1:1 Android: prepend official OverlaidOpening (Grand Prix / Knockout Tour / Special Cup) when available
+        if (!pureFreeRoam && dir != null && officialRouteId != null && officialKind != null) {
+            val openingId = ExtraMusicCatalog.openingIdForOfficialRoute(officialRouteId, officialKind)
+            if (openingId != null && isExtraTrackVisible(openingId)) {
+                val opening = extraMusicCatalog.otherMusic
+                    .filterIsInstance<ExtraMusicCatalog.OtherMusicItem.OverlaidOpening>()
+                    .firstOrNull { it.id == openingId }
+                if (opening != null &&
+                    File(dir, "audio/${opening.op.sha256}").isFile &&
+                    File(dir, "audio/${opening.telop.sha256}").isFile
+                ) {
+                    entries += LinearQueue.Entry(
+                        key = "official:$officialRouteId:opening:${opening.id}",
+                        title = opening.localizedName(lang),
+                        subtitle = routeTitle,
+                        sourceType = LinearSessionStore.SourceType.EXTRA,
+                        ostIndex = opening.ostIndex,
+                        durationMs = opening.durationMs,
+                        artworkName = opening.artwork,
+                        overlaidOpening = opening,
+                    )
+                }
+            }
+        }
 
         stops.forEachIndexed { idx, rawCode ->
             val code = rawCode.removeSuffix("_00")
-            if (idx > 0 && byCode.isNotEmpty() && (pureFreeRoam || roadRuleMode != RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT)) {
+            val prevLegDirect = !pureFreeRoam && idx > 0 &&
+                effectiveRule == RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT &&
+                !edgeHasExplicitOverride(idx - 1)
+            val nextLegDirect = !pureFreeRoam && idx < stops.lastIndex &&
+                effectiveRule == RoadJukeboxCatalog.RoadMusicRuleMode.KNOCKOUT_DIRECT &&
+                !edgeHasExplicitOverride(idx)
+
+            if (idx > 0 && byCode.isNotEmpty() && !prevLegDirect) {
                 val prev = stops[idx - 1].removeSuffix("_00")
                 val cfg = edgeConfigs.getOrNull(idx - 1)
                 if (cfg == null || cfg.musicEnabled) {
@@ -1962,7 +2275,7 @@ class DesktopPlayerController(
                         val roadItem = (if (legStep == 0) overrideItem else null) ?: run {
                             val roadCode = when {
                                 useGameFreeRoamPool -> freeRoamEngine?.pickNextFreeRoam(pureFreeRoamConfig.freeRoamMode, byCode.keys)
-                                roadRuleMode == RoadJukeboxCatalog.RoadMusicRuleMode.VS_NIGHT ->
+                                effectiveRule == RoadJukeboxCatalog.RoadMusicRuleMode.VS_NIGHT ->
                                     freeRoamEngine?.pickNextFreeRoam(FreeRoamJukeboxCatalog.FreeRoamMode.ONLINE_NIGHT, byCode.keys)
                                 else -> {
                                     val cands = roadPool?.candidatesFor(prev, code).orEmpty().filter { it in byCode }
@@ -1993,8 +2306,18 @@ class DesktopPlayerController(
                 }
             }
             if (!pureFreeRoam) {
+                val stopKey = "route:$routeTitle:stop:$idx:$code"
                 val explicitPreset = stopPresetIds.getOrNull(idx)?.let { presetsById[it] }
-                val customEntry = explicitPreset?.let { buildPresetEntry(it, routeTitle) }
+                val customEntry = explicitPreset?.let { preset ->
+                    buildPresetEntry(
+                        preset = preset,
+                        subtitleOverride = routeTitle,
+                        keyOverride = stopKey,
+                        enableOutgoingHandover = nextLegDirect,
+                        enableIncomingHandover = prevLegDirect,
+                        handoverSourceLabel = handoverLabel,
+                    )
+                }
                 if (customEntry != null) {
                     entries += customEntry
                 } else {
@@ -2006,12 +2329,21 @@ class DesktopPlayerController(
                         stopIndex = idx,
                         stopCount = stops.size,
                         stageCode = code,
-                        roadRuleMode = roadRuleMode,
+                        roadRuleMode = effectiveRule,
                         availableVariants = availableVariants,
                     )
                     val medley = medleysForCourse.firstOrNull { it.normalizedSuiteVariant.equals(preferredVariant, true) }
                         ?: medleysForCourse.firstOrNull()
-                    val medleyEntry = medley?.let { buildMedleyEntry(it, subtitleOverride = routeTitle) }
+                    val medleyEntry = medley?.let {
+                        buildMedleyEntry(
+                            medley = it,
+                            subtitleOverride = routeTitle,
+                            keyOverride = stopKey,
+                            enableOutgoingHandover = nextLegDirect,
+                            enableIncomingHandover = prevLegDirect,
+                            handoverSourceLabel = handoverLabel,
+                        )
+                    }
                     if (medleyEntry != null) {
                         entries += medleyEntry
                     }
@@ -2023,7 +2355,7 @@ class DesktopPlayerController(
             return
         }
         queue.setRepeatMode(if (loopWholeRoute) LinearQueue.RepeatMode.LIST else LinearQueue.RepeatMode.OFF)
-        startLinearQueue(entries, 0)
+        startLinearQueue(entries, 0, interTrackGapMs = if (pureFreeRoam) gapMs else 0L)
     }
 
     fun playOfficialRoute(
@@ -2045,6 +2377,7 @@ class DesktopPlayerController(
             routeSuiteMode = routeSuiteMode,
             pureFreeRoamConfig = pureFreeRoamConfig,
             officialKind = route.kind,
+            officialRouteId = route.id,
         )
     }
 
@@ -2070,7 +2403,15 @@ class DesktopPlayerController(
         }
     }
 
-    private fun buildPresetEntry(preset: CoursePreset, subtitleOverride: String? = null): LinearQueue.Entry? {
+    private fun buildPresetEntry(
+        preset: CoursePreset,
+        subtitleOverride: String? = null,
+        keyOverride: String? = null,
+        enableOutgoingHandover: Boolean = false,
+        enableIncomingHandover: Boolean = false,
+        nativeTransitionOverride: Boolean? = null,
+        handoverSourceLabel: String? = null,
+    ): LinearQueue.Entry? {
         val dir = _activePackDir.value ?: return null
         val minf = minfCatalog ?: return null
         val medleys = courseMedleyCatalog ?: return null
@@ -2084,13 +2425,18 @@ class DesktopPlayerController(
             resolver = resolver,
             segmentSwitchFadeOutMs = _settings.value.segmentSwitchFadeOutMs,
         ) ?: return null
+        val handoverOut = enableOutgoingHandover && resolved.outroHandoverFrame != null
+        val enableHandover = handoverOut || enableIncomingHandover
         return LinearQueue.Entry(
-            key = "preset:${preset.id}",
+            key = keyOverride ?: "preset:${preset.id}",
             title = "${_strings.value.localizedName(preset.courseCode)} · ${preset.name}",
             subtitle = subtitleOverride ?: _strings.value.get("preset_user_title"),
             durationMs = resolved.medley.durationMs,
             courseCode = preset.courseCode,
             presetId = preset.id,
+            nativeTransitionEnabled = enableHandover,
+            nativeTransitionOverride = nativeTransitionOverride,
+            nativeTransitionSourceLabel = if (handoverOut) handoverSourceLabel else null,
             courseMedley = resolved,
             sourceType = LinearSessionStore.SourceType.PRESET,
         )
@@ -2099,10 +2445,30 @@ class DesktopPlayerController(
     private fun buildMedleyEntry(
         medley: CourseMedleyCatalog.Medley,
         subtitleOverride: String? = null,
+        keyOverride: String? = null,
+        enableOutgoingHandover: Boolean = false,
+        enableIncomingHandover: Boolean = false,
+        nativeTransitionOverride: Boolean? = null,
+        handoverSourceLabel: String? = null,
     ): LinearQueue.Entry? {
         val dir = _activePackDir.value ?: return null
         val idents = audioIdentities ?: return null
-        val resolved = CourseMedleyCompiler.resolveMedley(
+        val minf = minfCatalog
+        val catalog = courseMedleyCatalog
+        val resolved = if (minf != null && catalog != null) {
+            val resolver = CourseFlowRecipeBuilder.packSourceResolver(_activeManifest.value, idents, dir, extraMusicCatalog)
+            CourseFlowRecipeBuilder.resolvePresetRef(
+                courseCode = medley.courseCode,
+                presetRef = PresetRefs.forSuiteVariant(medley.normalizedSuiteVariant),
+                userPresets = emptyList(),
+                minf = minf,
+                medleyCatalog = catalog,
+                resolver = resolver,
+                segmentSwitchFadeOutMs = _settings.value.segmentSwitchFadeOutMs,
+            )
+        } else {
+            null
+        } ?: CourseMedleyCompiler.resolveMedley(
             medley = medley,
             sampleRate = courseMedleyCatalog?.sampleRate ?: 48_000,
             identities = idents,
@@ -2111,39 +2477,129 @@ class DesktopPlayerController(
         ) ?: return null
         val courseTitle = _strings.value.localizedName(medley.courseCode, medley.courseCode)
         val variantLabel = suiteVariantLabel(_strings.value, medley.normalizedSuiteVariant)
+        val handoverOut = enableOutgoingHandover && resolved.outroHandoverFrame != null
+        val enableHandover = handoverOut || enableIncomingHandover
         return LinearQueue.Entry(
-            key = "medley:${medley.id}",
+            key = keyOverride ?: "medley:${medley.id}",
             title = "$courseTitle · $variantLabel",
             subtitle = subtitleOverride ?: _strings.value.get("discovery_suite"),
-            durationMs = medley.durationMs,
+            durationMs = resolved.medley.durationMs,
             courseCode = medley.courseCode,
             medleyId = medley.id,
+            nativeTransitionEnabled = enableHandover,
+            nativeTransitionOverride = nativeTransitionOverride,
+            nativeTransitionSourceLabel = if (handoverOut) handoverSourceLabel else null,
             courseMedley = resolved,
             sourceType = LinearSessionStore.SourceType.MEDLEY,
         )
     }
 
-    fun startLinearQueue(entries: List<LinearQueue.Entry>, startIndex: Int) {
+    fun startLinearQueue(
+        entries: List<LinearQueue.Entry>,
+        startIndex: Int,
+        interTrackGapMs: Long = 0L,
+        dynamicSupplier: (() -> LinearQueue.Entry?)? = null,
+        targetBuffer: Int = 12,
+        freeRoamRadio: Boolean = false,
+    ) {
+        pureFreeRoamDurationJob?.cancel()
+        pureFreeRoamDurationJob = null
+        gapJob?.cancel()
+        gapJob = null
+        invalidatePreload()
+        linearInterTrackGapMs = interTrackGapMs
+        dynamicNextSupplier = dynamicSupplier
+        dynamicTargetBuffer = targetBuffer
+        isFreeRoamRadioSession = freeRoamRadio
         val first = queue.startSession(entries, startIndex) ?: return
+        topUpDynamicQueueIfNeeded()
         _queueSnapshot.value = queue.snapshot()
         openLinearEntry(first)
     }
 
+    private fun yieldLinearSessionForInteractive() {
+        gapJob?.cancel()
+        gapJob = null
+        pureFreeRoamDurationJob?.cancel()
+        pureFreeRoamDurationJob = null
+        dynamicNextSupplier = null
+        isFreeRoamRadioSession = false
+        linearInterTrackGapMs = 0L
+        activeChainWindows = emptyList()
+        activeChainIndex = 0
+        activeBaseFrames = 0L
+        activeHasLoopPoints = false
+        activeLoopStart = -1L
+        activeLoopEnd = -1L
+        invalidatePreload()
+        queue.clear()
+        _queueSnapshot.value = queue.snapshot()
+    }
+
+    private fun topUpDynamicQueueIfNeeded() {
+        val supplier = dynamicNextSupplier ?: return
+        val target = dynamicTargetBuffer.coerceAtLeast(2)
+        val missing = (target - queue.snapshot().upNext.size).coerceAtLeast(0)
+        if (missing <= 0) return
+        val batch = mutableListOf<LinearQueue.Entry>()
+        repeat(missing) {
+            val next = supplier() ?: return@repeat
+            batch += next
+        }
+        if (batch.isNotEmpty()) {
+            queue.enqueueEndBatch(batch)
+        }
+    }
+
+    private fun invalidateChainIfHeadChanged(): Boolean {
+        val expectedNextKey = activeChainWindows.getOrNull(activeChainIndex + 1)?.entryKey
+        val current = queue.snapshot().current
+        val firstUpcomingKey = queue.peekNextEntries(1).firstOrNull()?.key
+        if (activeChainWindows.isNotEmpty() && current != null && firstUpcomingKey != expectedNextKey) {
+            val pos = session.state.value.positionFrames.coerceAtLeast(0L)
+            activeChainWindows = emptyList()
+            activeChainIndex = 0
+            invalidatePreload()
+            openLinearEntry(current, initialSeekFrames = pos, allowChaining = false)
+            return true
+        }
+        return false
+    }
+
     fun enqueuePlayNext(entry: LinearQueue.Entry) {
         queue.enqueueNext(entry)
+        if (!invalidateChainIfHeadChanged()) {
+            refreshPreloadIfNeeded()
+        }
         _queueSnapshot.value = queue.snapshot()
     }
 
     fun jumpToQueueEntry(entryKey: String) {
         val snap = queue.snapshot()
-        val combined = listOfNotNull(snap.current) + snap.tempQueue + snap.upNext
-        val idx = combined.indexOfFirst { it.key == entryKey }
-        if (idx >= 0) {
-            startLinearQueue(combined, idx)
+        val tempIdx = snap.tempQueue.indexOfFirst { it.key == entryKey }
+        if (tempIdx >= 0) {
+            val chosen = queue.jumpToTemp(tempIdx) ?: return
+            _queueSnapshot.value = queue.snapshot()
+            openLinearEntry(chosen)
+            return
+        }
+        val upIdx = snap.upNext.indexOfFirst { it.key == entryKey }
+        if (upIdx >= 0) {
+            val chosen = queue.jumpToUpcoming(upIdx) ?: return
+            _queueSnapshot.value = queue.snapshot()
+            openLinearEntry(chosen)
         }
     }
 
     fun clearQueue() {
+        pureFreeRoamDurationJob?.cancel()
+        pureFreeRoamDurationJob = null
+        gapJob?.cancel()
+        gapJob = null
+        dynamicNextSupplier = null
+        isFreeRoamRadioSession = false
+        linearInterTrackGapMs = 0L
+        invalidatePreload()
         queue.clear()
         _queueSnapshot.value = queue.snapshot()
         stopPlayback()
@@ -2151,31 +2607,596 @@ class DesktopPlayerController(
 
     fun toggleShuffle() {
         queue.setShuffle(!queue.shuffle)
+        if (!invalidateChainIfHeadChanged()) {
+            refreshPreloadIfNeeded()
+        }
         _queueSnapshot.value = queue.snapshot()
     }
 
     fun cycleRepeatMode() {
-        queue.setRepeatMode(queue.repeatMode.next())
+        val nextMode = queue.repeatMode.next()
+        queue.setRepeatMode(nextMode)
+        val current = queue.snapshot().current
+        val st = session.state.value
+        val aFrame = _abLoopStartFrame.value
+        val bFrame = _abLoopEndFrame.value
+        if (aFrame != null && bFrame != null && bFrame > aFrame) {
+            refreshPreloadIfNeeded()
+            _queueSnapshot.value = queue.snapshot()
+            return
+        }
+        if (st.linear && st.active && supportsNativeAbLoop(current)) {
+            val single = nextMode == LinearQueue.RepeatMode.SINGLE
+            if (activeHasLoopPoints) {
+                if (single) {
+                    session.setLinearFadeWindow(-1L, 0L, activeBaseFrames)
+                } else {
+                    val sr = st.sampleRate.takeIf { it > 0 } ?: 48_000
+                    val timing = NonInteractiveLoopPolicy.computeEffectiveFrames(
+                        baseFrames = activeBaseFrames,
+                        loopStart = activeLoopStart,
+                        loopEnd = activeLoopEnd,
+                        hasLoop = true,
+                        sampleRate = sr,
+                        config = _settings.value.loopPolicy,
+                    )
+                    val curTransport = session.currentTransportFrame()
+                    val sourcePos = session.currentLinearSourceFrame()
+                    session.setLinearFadeWindow(timing.totalFrames, timing.fadeOutFrames, timing.totalFrames)
+                    if (curTransport >= timing.fadeStartFrame && sourcePos != null) {
+                        val rebased = sourcePos.coerceIn(0L, (timing.totalFrames - 1L).coerceAtLeast(0L))
+                        seekLinearLocalFrame(rebased)
+                    }
+                }
+            } else {
+                session.setLinearRepeat(single, activeLoopStart, activeLoopEnd)
+            }
+        } else if (nextMode == LinearQueue.RepeatMode.SINGLE && activeChainWindows.isNotEmpty() && current != null) {
+            val pos = st.positionFrames.coerceAtLeast(0L)
+            activeChainWindows = emptyList()
+            activeChainIndex = 0
+            invalidatePreload()
+            openLinearEntry(current, initialSeekFrames = pos, allowChaining = false)
+            _queueSnapshot.value = queue.snapshot()
+            return
+        }
+        refreshPreloadIfNeeded()
         _queueSnapshot.value = queue.snapshot()
     }
 
-    private fun openLinearEntry(entry: LinearQueue.Entry) {
+    private fun supportsNativeAbLoop(entry: LinearQueue.Entry?): Boolean =
+        entry != null &&
+            entry.overlaidOpening == null &&
+            entry.chainedSequence == null &&
+            entry.courseMedley == null &&
+            activeChainWindows.isEmpty()
+
+    private fun applyNativeRepeatForCurrentState() {
+        val current = queue.snapshot().current
+        val st = session.state.value
+        if (!st.linear || !st.active || !supportsNativeAbLoop(current)) return
+        val a = _abLoopStartFrame.value
+        val b = _abLoopEndFrame.value
+        if (a != null && b != null && b > a) {
+            if (activeHasLoopPoints) {
+                session.setLinearFadeWindow(-1L, 0L, st.totalFrames.coerceAtLeast(activeBaseFrames))
+            }
+            session.setLinearRepeat(true, a, b)
+            return
+        }
+        val single = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        if (activeHasLoopPoints) {
+            session.setLinearRepeat(true, activeLoopStart, activeLoopEnd)
+            if (single) {
+                session.setLinearFadeWindow(-1L, 0L, activeBaseFrames)
+            } else {
+                val sr = st.sampleRate.takeIf { it > 0 } ?: 48_000
+                val timing = NonInteractiveLoopPolicy.computeEffectiveFrames(
+                    baseFrames = activeBaseFrames,
+                    loopStart = activeLoopStart,
+                    loopEnd = activeLoopEnd,
+                    hasLoop = true,
+                    sampleRate = sr,
+                    config = _settings.value.loopPolicy,
+                )
+                session.setLinearFadeWindow(timing.totalFrames, timing.fadeOutFrames, timing.totalFrames)
+            }
+        } else {
+            session.setLinearRepeat(single, activeLoopStart, activeLoopEnd)
+        }
+    }
+
+    private fun applyLiveNonInteractiveLoopConfig(config: NonInteractiveLoopConfig) {
+        val current = queue.snapshot().current
+        val st = session.state.value
+        val single = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        val hasAb = _abLoopStartFrame.value != null && _abLoopEndFrame.value != null
+        if (st.linear && st.active && supportsNativeAbLoop(current) && activeHasLoopPoints && !single && !hasAb) {
+            val sr = st.sampleRate.takeIf { it > 0 } ?: 48_000
+            val timing = NonInteractiveLoopPolicy.computeEffectiveFrames(
+                baseFrames = activeBaseFrames,
+                loopStart = activeLoopStart,
+                loopEnd = activeLoopEnd,
+                hasLoop = true,
+                sampleRate = sr,
+                config = config,
+            )
+            val currentPos = session.currentTransportFrame()
+            session.setLinearFadeWindow(timing.totalFrames, timing.fadeOutFrames, timing.totalFrames)
+            if (currentPos >= timing.totalFrames) {
+                val targetPos = timing.fadeStartFrame.coerceIn(0L, (timing.totalFrames - 1L).coerceAtLeast(0L))
+                seekLinearLocalFrame(targetPos)
+            }
+        }
+        invalidatePreload()
+        refreshPreloadIfNeeded()
+    }
+
+    private fun invalidatePreload() {
+        preloadGen.incrementAndGet()
+        preloadJob?.cancel()
+        preloadJob = null
+        val stale = preparedNext
+        preparedNext = null
+        if (stale != null) {
+            scope.launch(NonCancellable + Dispatchers.IO) { stale.prepared.discard() }
+        }
+    }
+
+    private fun refreshPreloadIfNeeded() {
+        if (!session.state.value.linear || !session.state.value.active) return
+        val singleLoop = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        val expectedTarget = if (singleLoop) {
+            queue.snapshot().current?.takeIf { !supportsNativeAbLoop(it) }
+        } else {
+            queue.peekNextEntries(1).firstOrNull()
+        }
+        val curPreload = preparedNext
+        if (curPreload != null) {
+            val chainValid = if (curPreload.chainWindows.isEmpty()) {
+                true
+            } else if (singleLoop || expectedTarget == null) {
+                false
+            } else {
+                val expectedChain = LinearHandoverPlanner.collectChainEntries(
+                    expectedTarget,
+                    queue.peekNextEntries(LinearHandoverPlanner.MAX_CHAIN_SEGMENTS).drop(1),
+                ).map { it.key }
+                expectedChain == curPreload.chainKeys
+            }
+            if (expectedTarget != null &&
+                curPreload.entryKey == expectedTarget.key &&
+                curPreload.singleLoop == singleLoop &&
+                curPreload.loopConfig == _settings.value.loopPolicy &&
+                chainValid
+            ) {
+                return
+            }
+            invalidatePreload()
+        }
+        schedulePreloadNext(interactiveRequestGen.get())
+    }
+
+    private fun consumePreparedIfMatching(
+        entry: LinearQueue.Entry,
+        initialSeekFrames: Long,
+        allowChaining: Boolean,
+    ): PreparedNextEntry? {
+        if (initialSeekFrames != 0L) {
+            invalidatePreload()
+            return null
+        }
+        val cand = preparedNext ?: return null
+        val singleLoop = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        if (cand.entryKey != entry.key ||
+            cand.singleLoop != singleLoop ||
+            cand.loopConfig != _settings.value.loopPolicy
+        ) {
+            invalidatePreload()
+            return null
+        }
+        val canChain = allowChaining &&
+            !singleLoop &&
+            entry.courseMedley != null &&
+            PlaybackTimers.sleepState.value.mode != SleepTimerMode.AFTER_CURRENT_TRACK
+        if (cand.chainWindows.isNotEmpty()) {
+            val expectedKeys = if (canChain) {
+                LinearHandoverPlanner.collectChainEntries(
+                    entry,
+                    queue.peekNextEntries(LinearHandoverPlanner.MAX_CHAIN_SEGMENTS - 1),
+                ).map { it.key }
+            } else emptyList()
+            if (expectedKeys != cand.chainKeys) {
+                invalidatePreload()
+                return null
+            }
+        } else if (canChain) {
+            val chainEntries = LinearHandoverPlanner.collectChainEntries(
+                entry,
+                queue.peekNextEntries(LinearHandoverPlanner.MAX_CHAIN_SEGMENTS - 1),
+            )
+            if (chainEntries.size >= 2) {
+                invalidatePreload()
+                return null
+            }
+        }
+        preparedNext = null
+        preloadGen.incrementAndGet()
+        preloadJob?.cancel()
+        preloadJob = null
+        return cand
+    }
+
+    private fun schedulePreloadNext(reqGen: Long) {
         val dir = _activePackDir.value ?: return
+        if (session.uninterruptible) return
+        if (PlaybackTimers.sleepState.value.mode == SleepTimerMode.AFTER_CURRENT_TRACK) return
+        if (activeChainWindows.isNotEmpty() && activeChainIndex < activeChainWindows.lastIndex) return
+        val singleLoop = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        val loopCfg = _settings.value.loopPolicy
+        val nextEntry = if (singleLoop) {
+            val current = queue.snapshot().current ?: return
+            if (supportsNativeAbLoop(current)) return
+            current
+        } else {
+            queue.peekNextEntries(1).firstOrNull() ?: return
+        }
+        if (nextEntry.key.contains("special_cup_appears", ignoreCase = true)) return
+        if (preparedNext?.entryKey == nextEntry.key &&
+            preparedNext?.singleLoop == singleLoop &&
+            preparedNext?.loopConfig == loopCfg
+        ) return
+        val upcomingAfterNext = if (singleLoop) emptyList() else queue.peekNextEntries(LinearHandoverPlanner.MAX_CHAIN_SEGMENTS).drop(1)
+        val chainEntries = if (!singleLoop && nextEntry.courseMedley != null) {
+            LinearHandoverPlanner.collectChainEntries(nextEntry, upcomingAfterNext)
+        } else emptyList()
+        val myPreload = preloadGen.incrementAndGet()
+        preloadJob?.cancel()
+        preloadJob = scope.launch {
+            delay(200L)
+            if (!isActive || reqGen != interactiveRequestGen.get() || myPreload != preloadGen.get()) return@launch
+            val built = withContext(Dispatchers.IO) {
+                runCatching { prepareLinearOffMain(nextEntry, chainEntries, dir, singleLoop, loopCfg) }.getOrNull()
+            } ?: return@launch
+            if (!isActive || reqGen != interactiveRequestGen.get() || myPreload != preloadGen.get()) {
+                withContext(NonCancellable + Dispatchers.IO) { built.prepared.discard() }
+                return@launch
+            }
+            val old = preparedNext
+            preparedNext = built
+            if (old != null) {
+                withContext(NonCancellable + Dispatchers.IO) { old.prepared.discard() }
+            }
+        }
+    }
+
+    private fun prepareLinearOffMain(
+        entry: LinearQueue.Entry,
+        chainEntries: List<LinearQueue.Entry>,
+        dir: File,
+        singleLoop: Boolean,
+        loopCfg: NonInteractiveLoopConfig,
+    ): PreparedNextEntry? {
+        if (entry.overlaidOpening != null) {
+            val op = entry.overlaidOpening!!
+            val opBytes = File(dir, "audio/${op.op.sha256}").readBytes()
+            val telopBytes = File(dir, "audio/${op.telop.sha256}").readBytes()
+            val compiled = ExtraInteractiveCompilers.compileOverlaidOpeningGraph(op, opBytes, telopBytes)
+            val prep = session.prepareFlow(
+                title = entry.title,
+                packet = compiled.packet,
+                assets = compiled.assets,
+                frames = compiled.totalFrames,
+                startSegment = 100,
+                streamed = true,
+                linear = true,
+            )
+            return (prep as? PlaybackSession.PrepareResult.Ok)?.let {
+                PreparedNextEntry(entry.key, emptyList(), singleLoop, loopCfg, it.prepared, compiled.totalFrames, compiled.totalFrames, op.op.sampleRate)
+            }
+        }
+        if (entry.chainedSequence != null) {
+            val ch = entry.chainedSequence!!
+            val bytesMap = ch.parts.associate { it.asset.stem to File(dir, "audio/${it.asset.sha256}").readBytes() }
+            val compiled = ExtraInteractiveCompilers.compileChainedSequenceGraph(ch, bytesMap)
+            val sr = ch.parts.firstOrNull()?.asset?.sampleRate ?: 48_000
+            val prep = session.prepareFlow(
+                title = entry.title,
+                packet = compiled.packet,
+                assets = compiled.assets,
+                frames = compiled.totalFrames,
+                startSegment = 100,
+                streamed = true,
+                linear = true,
+            )
+            return (prep as? PlaybackSession.PrepareResult.Ok)?.let {
+                PreparedNextEntry(entry.key, emptyList(), singleLoop, loopCfg, it.prepared, compiled.totalFrames, compiled.totalFrames, sr)
+            }
+        }
+        if (entry.courseMedley != null) {
+            if (!singleLoop && chainEntries.size >= 2) {
+                val (filesByStem, fallbackBytes) = resolveMedleyStemsOnDisk(
+                    chainEntries.flatMap { item -> item.courseMedley?.stemDigests?.entries?.map { it.key to it.value }.orEmpty() },
+                    dir,
+                )
+                val pairs = chainEntries.map { item -> item.key to item.courseMedley!! }
+                val chain = CourseMedleyChainCompiler.compileChainFromFiles(pairs, filesByStem, fallbackBytes)
+                val chainSeekLimit = chain.windows.lastOrNull()?.let { it.originTransportFrame + it.displayTotalFrames } ?: chain.firstTotalFrames
+                val prep = session.prepareFlowFromFiles(
+                    title = entry.title,
+                    packet = chain.packet,
+                    assets = chain.assets,
+                    frames = chain.firstTotalFrames,
+                    startSegment = 100,
+                    streamed = true,
+                    autoAdvance = chain.autoAdvance,
+                    prequeueInitial = true,
+                    linear = true,
+                    seekLimitFrames = chainSeekLimit,
+                )
+                return (prep as? PlaybackSession.PrepareResult.Ok)?.let {
+                    PreparedNextEntry(
+                        entryKey = entry.key,
+                        chainKeys = chainEntries.map { c -> c.key },
+                        singleLoop = false,
+                        loopConfig = loopCfg,
+                        prepared = it.prepared,
+                        totalFrames = chain.firstTotalFrames,
+                        baseFrames = chain.firstTotalFrames,
+                        sampleRate = chain.sampleRate,
+                        chainWindows = chain.windows,
+                    )
+                }
+            }
+            val resolved = entry.courseMedley!!
+            val (files, fallbackBytes) = resolveMedleyStemsOnDisk(resolved.stemDigests.entries.map { it.key to it.value }, dir)
+            val compiled = CourseMedleyCompiler.compileGraphFromFiles(
+                medley = resolved.medley,
+                sampleRate = resolved.sampleRate,
+                filesByStem = files,
+                knownDigestsHex = resolved.stemDigests,
+                fallbackBytesByStem = fallbackBytes,
+            )
+            val prep = session.prepareFlowFromFiles(
+                title = entry.title,
+                packet = compiled.packet,
+                assets = compiled.assets,
+                frames = compiled.totalFrames,
+                startSegment = 100,
+                streamed = true,
+                linear = true,
+            )
+            return (prep as? PlaybackSession.PrepareResult.Ok)?.let {
+                PreparedNextEntry(entry.key, emptyList(), singleLoop, loopCfg, it.prepared, compiled.totalFrames, compiled.totalFrames, resolved.sampleRate)
+            }
+        }
+        val sha = entry.assetSha256 ?: return null
+        val file = File(dir, "audio/$sha")
+        if (!file.isFile) return null
+        val header = (BwavHeader.readFile(file) as? BwavHeader.Result.Ok)?.info
+        val baseFrames = header?.frames?.toLong() ?: (entry.durationMs * 48L).coerceAtLeast(48_000L)
+        val sr = header?.sampleRate ?: 48_000
+        val loopStart = entry.loopStart ?: header?.loopStart?.toLong()
+        val loopEnd = entry.loopEnd ?: header?.loopEnd?.toLong()
+        val hasLoopPoints = NonInteractiveLoopPolicy.hasValidLoopPoints(
+            baseFrames = baseFrames,
+            loopStart = loopStart,
+            loopEnd = loopEnd,
+            hasLoop = entry.loop || (loopStart != null && loopEnd != null),
+        )
+        val timing = if (hasLoopPoints && !singleLoop) {
+            NonInteractiveLoopPolicy.computeEffectiveFrames(
+                baseFrames = baseFrames,
+                loopStart = loopStart,
+                loopEnd = loopEnd,
+                hasLoop = true,
+                sampleRate = sr,
+                config = loopCfg,
+            )
+        } else null
+        val total = timing?.totalFrames ?: baseFrames
+        val prep = session.prepareLinearFile(
+            title = entry.title,
+            file = file,
+            assetId = sha,
+            frames = baseFrames,
+            loop = singleLoop || hasLoopPoints,
+            streamed = true,
+            loopStart = loopStart,
+            loopEnd = loopEnd,
+            fadeEndFrames = timing?.totalFrames ?: -1L,
+            fadeOutFrames = timing?.fadeOutFrames ?: 0L,
+            displayTotalFrames = total,
+        )
+        return (prep as? PlaybackSession.PrepareResult.Ok)?.let {
+            PreparedNextEntry(
+                entryKey = entry.key,
+                chainKeys = emptyList(),
+                singleLoop = singleLoop,
+                loopConfig = loopCfg,
+                prepared = it.prepared,
+                totalFrames = total,
+                baseFrames = baseFrames,
+                sampleRate = sr,
+                hasLoopPoints = hasLoopPoints,
+                loopStart = loopStart ?: -1L,
+                loopEnd = loopEnd ?: -1L,
+            )
+        }
+    }
+
+    private fun resolveMedleyStemsOnDisk(
+        stemDigests: List<Pair<String, String>>,
+        packDir: File,
+    ): Pair<Map<String, File>, Map<String, ByteArray>> {
+        val files = linkedMapOf<String, File>()
+        val fallbackBytes = linkedMapOf<String, ByteArray>()
+        for ((stem, sha) in stemDigests) {
+            if (stem in files || stem in fallbackBytes) continue
+            val diskFile = File(packDir, "audio/$sha")
+            if (diskFile.isFile) {
+                files[stem] = diskFile
+            } else if (stem.equals("BGM_Seq_FinalLapFF", ignoreCase = true)) {
+                loadFinalLapFanfareBytes(packDir)?.let { fallbackBytes[stem] = it }
+            }
+        }
+        return files to fallbackBytes
+    }
+
+    private fun handleChainSegmentAdvanced(segmentId: Int) {
+        if (PlaybackTimers.engine.consumeAfterCurrentTrackOnNaturalEnd()) {
+            activeChainWindows = emptyList()
+            activeChainIndex = 0
+            stopPlayback()
+            return
+        }
+        val windows = activeChainWindows
+        val winIdx = windows.indexOfFirst { it.segmentId == segmentId }
+        if (winIdx <= activeChainIndex || winIdx !in windows.indices) return
+        val targetWindow = windows[winIdx]
+        val advanced = queue.advanceSilentForHandover(targetWindow.entryKey)
+        if (advanced == null) {
+            activeChainWindows = emptyList()
+            activeChainIndex = 0
+            handleNaturalTrackEnd()
+            return
+        }
+        activeChainIndex = winIdx
+        clearAbLoop()
+        session.updateLinearWindow(
+            title = advanced.title,
+            totalFrames = targetWindow.displayTotalFrames,
+            transportOriginFrames = targetWindow.originTransportFrame,
+            artworkName = advanced.artworkName,
+            courseCode = advanced.courseCode,
+            subtitle = advanced.subtitle,
+        )
+        activeTrackKey = advanced.key
+        activeTrackSha = advanced.assetSha256
+        activeCourseCode = advanced.courseCode
+        activeSubtitle = advanced.subtitle
+        activeArtworkCandidates = when {
+            !advanced.artworkName.isNullOrBlank() -> listOf(advanced.artworkName!!, "album.webp")
+            !advanced.courseCode.isNullOrBlank() -> DesktopArtworkCache.courseCoverCandidates(advanced.courseCode)
+            else -> listOf("album.webp", "album.png")
+        }
+        _queueSnapshot.value = queue.snapshot()
+        recordPlayStat(advanced.key)
+        advanced.courseCode?.let { recordRecentCourse(it) }
+        if (winIdx == windows.lastIndex) {
+            schedulePreloadNext(interactiveRequestGen.get())
+        }
+    }
+
+    private fun openLinearEntry(
+        entry: LinearQueue.Entry,
+        initialSeekFrames: Long = 0L,
+        allowChaining: Boolean = true,
+        flushOutput: Boolean = true,
+    ) {
+        val dir = _activePackDir.value ?: return
+        gapJob?.cancel()
+        gapJob = null
         clearInteractiveState()
         clearAbLoop()
+        activeChainWindows = emptyList()
+        activeChainIndex = 0
         val reqId = interactiveRequestGen.incrementAndGet()
 
+        val preloadedHit = consumePreparedIfMatching(entry, initialSeekFrames, allowChaining)
+        if (preloadedHit != null) {
+            activeBaseFrames = preloadedHit.baseFrames
+            activeHasLoopPoints = preloadedHit.hasLoopPoints
+            activeLoopStart = preloadedHit.loopStart
+            activeLoopEnd = preloadedHit.loopEnd
+            activeChainWindows = preloadedHit.chainWindows
+            activeChainIndex = 0
+            activeTrackKey = entry.key
+            activeTrackSha = entry.assetSha256
+            activeCourseCode = entry.courseCode
+            activeSubtitle = entry.subtitle
+            activeArtworkCandidates = when {
+                !entry.artworkName.isNullOrBlank() -> listOf(entry.artworkName!!, "album.webp")
+                !entry.courseCode.isNullOrBlank() -> DesktopArtworkCache.courseCoverCandidates(entry.courseCode)
+                else -> listOf("album.webp", "album.png")
+            }
+            session.commitPrepared(preloadedHit.prepared, flushOutput = flushOutput)
+            _queueSnapshot.value = queue.snapshot()
+            recordPlayStat(entry.key)
+            entry.courseCode?.let { recordRecentCourse(it) }
+            schedulePreloadNext(reqId)
+            return
+        }
+
+        val singleLoop = queue.repeatMode == LinearQueue.RepeatMode.SINGLE
+        val canChain = allowChaining &&
+            !singleLoop &&
+            entry.courseMedley != null &&
+            PlaybackTimers.sleepState.value.mode != SleepTimerMode.AFTER_CURRENT_TRACK
+        val chainEntries = if (canChain) {
+            LinearHandoverPlanner.collectChainEntries(
+                entry,
+                queue.peekNextEntries(LinearHandoverPlanner.MAX_CHAIN_SEGMENTS - 1),
+            )
+        } else {
+            emptyList()
+        }
+
         scope.launch(Dispatchers.IO) {
+            var compiledChainWindows: List<CourseMedleyChainCompiler.SegmentWindow> = emptyList()
+            var preparedBaseFrames = 0L
+            var preparedHasLoop = false
+            var preparedLoopStart = -1L
+            var preparedLoopEnd = -1L
             val prep = when {
+                entry.courseMedley != null && chainEntries.size >= 2 -> {
+                    val (filesByStem, fallbackBytes) = resolveMedleyStemsOnDisk(
+                        chainEntries.flatMap { item ->
+                            item.courseMedley?.stemDigests?.entries?.map { it.key to it.value }.orEmpty()
+                        },
+                        dir,
+                    )
+                    val pairs = chainEntries.map { item -> item.key to item.courseMedley!! }
+                    val chain = runCatching {
+                        CourseMedleyChainCompiler.compileChainFromFiles(pairs, filesByStem, fallbackBytes)
+                    }.getOrElse {
+                        _statusBanner.value = "${_strings.value.get("player_err_prepare_flow")}: ${it.message}"
+                        return@launch
+                    }
+                    compiledChainWindows = chain.windows
+                    val maxChainSeek = chain.windows.firstOrNull()?.handoverExitFrame?.minus(1L)?.coerceAtLeast(0L)
+                        ?: (chain.firstTotalFrames - 1L).coerceAtLeast(0L)
+                    val clampedSeek = initialSeekFrames.coerceIn(0L, maxChainSeek)
+                    val chainSeekLimit = chain.windows.lastOrNull()
+                        ?.let { it.originTransportFrame + it.displayTotalFrames }
+                        ?: chain.firstTotalFrames
+                    session.prepareFlowFromFiles(
+                        title = entry.title,
+                        packet = chain.packet,
+                        assets = chain.assets,
+                        frames = chain.firstTotalFrames,
+                        startSegment = 100,
+                        streamed = true,
+                        autoAdvance = chain.autoAdvance,
+                        prequeueInitial = clampedSeek == 0L,
+                        linear = true,
+                        initialSeekFrames = clampedSeek,
+                        seekLimitFrames = chainSeekLimit,
+                    )
+                }
                 entry.courseMedley != null -> {
                     val resolved = entry.courseMedley!!
-                    val files = resolved.stemDigests.mapValues { (_, sha) -> File(dir, "audio/$sha") }
+                    val (files, fallbackBytes) = resolveMedleyStemsOnDisk(
+                        resolved.stemDigests.entries.map { it.key to it.value },
+                        dir,
+                    )
                     val compiled = runCatching {
                         CourseMedleyCompiler.compileGraphFromFiles(
                             medley = resolved.medley,
                             sampleRate = resolved.sampleRate,
                             filesByStem = files,
                             knownDigestsHex = resolved.stemDigests,
+                            fallbackBytesByStem = fallbackBytes,
                         )
                     }.getOrElse {
                         _statusBanner.value = "${_strings.value.get("player_err_prepare_flow")}: ${it.message}"
@@ -2189,6 +3210,7 @@ class DesktopPlayerController(
                         startSegment = 100,
                         streamed = true,
                         linear = true,
+                        initialSeekFrames = initialSeekFrames.coerceIn(0L, (compiled.totalFrames - 1L).coerceAtLeast(0L)),
                     )
                 }
                 entry.overlaidOpening != null -> {
@@ -2250,6 +3272,11 @@ class DesktopPlayerController(
                         )
                     } else null
                     val total = timing?.totalFrames ?: baseFrames
+                    preparedBaseFrames = baseFrames
+                    preparedHasLoop = hasLoopPoints
+                    preparedLoopStart = loopStart ?: -1L
+                    preparedLoopEnd = loopEnd ?: -1L
+                    val clampedSeek = initialSeekFrames.coerceIn(0L, (total - 1L).coerceAtLeast(0L))
                     session.prepareLinearFile(
                         title = entry.title,
                         file = file,
@@ -2259,6 +3286,7 @@ class DesktopPlayerController(
                         streamed = true,
                         loopStart = loopStart,
                         loopEnd = loopEnd,
+                        initialSeekFrames = clampedSeek,
                         fadeEndFrames = timing?.totalFrames ?: -1L,
                         fadeOutFrames = timing?.fadeOutFrames ?: 0L,
                         displayTotalFrames = total,
@@ -2271,6 +3299,12 @@ class DesktopPlayerController(
                 return@launch
             }
             if (prep is PlaybackSession.PrepareResult.Ok) {
+                activeBaseFrames = preparedBaseFrames
+                activeHasLoopPoints = preparedHasLoop
+                activeLoopStart = preparedLoopStart
+                activeLoopEnd = preparedLoopEnd
+                activeChainWindows = compiledChainWindows
+                activeChainIndex = 0
                 activeTrackKey = entry.key
                 activeTrackSha = entry.assetSha256
                 activeCourseCode = entry.courseCode
@@ -2280,10 +3314,11 @@ class DesktopPlayerController(
                     !entry.courseCode.isNullOrBlank() -> DesktopArtworkCache.courseCoverCandidates(entry.courseCode)
                     else -> listOf("album.webp", "album.png")
                 }
-                session.commitPrepared(prep.prepared, flushOutput = true)
+                session.commitPrepared(prep.prepared, flushOutput = flushOutput)
                 _queueSnapshot.value = queue.snapshot()
                 recordPlayStat(entry.key)
                 entry.courseCode?.let { recordRecentCourse(it) }
+                schedulePreloadNext(reqId)
             } else if (prep is PlaybackSession.PrepareResult.Failed) {
                 _statusBanner.value = prep.reason
             }
@@ -2331,6 +3366,20 @@ class DesktopPlayerController(
         }
         clearInteractiveState()
         clearAbLoop()
+        gapJob?.cancel()
+        gapJob = null
+        pureFreeRoamDurationJob?.cancel()
+        pureFreeRoamDurationJob = null
+        dynamicNextSupplier = null
+        isFreeRoamRadioSession = false
+        linearInterTrackGapMs = 0L
+        invalidatePreload()
+        activeChainWindows = emptyList()
+        activeChainIndex = 0
+        activeBaseFrames = 0L
+        activeHasLoopPoints = false
+        activeLoopStart = -1L
+        activeLoopEnd = -1L
         activeTrackKey = null
         activeTrackSha = null
         activeCourseCode = null
@@ -2340,11 +3389,24 @@ class DesktopPlayerController(
         session.stop()
     }
 
+    private fun seekLinearLocalFrame(localFrame: Long) {
+        val activeWindow = activeChainWindows.getOrNull(activeChainIndex)
+        val handoverExit = activeWindow?.handoverExitFrame
+        val clamped = localFrame.coerceAtLeast(0L)
+        val localTarget = when {
+            handoverExit != null -> clamped.coerceAtMost((handoverExit - 1L).coerceAtLeast(0L))
+            activeWindow != null && activeWindow.displayTotalFrames > 0L -> clamped.coerceAtMost(activeWindow.displayTotalFrames)
+            else -> clamped
+        }
+        val effectiveTarget = (activeWindow?.originTransportFrame ?: 0L) + localTarget
+        scope.launch(Dispatchers.IO) { session.seek(effectiveTarget) }
+    }
+
     fun seekToFraction(fraction: Float) {
         val st = session.state.value
         if (!st.active || st.totalFrames <= 0L || session.uninterruptible || !st.linear) return
         val target = (st.totalFrames * fraction.coerceIn(0f, 1f)).toLong()
-        scope.launch(Dispatchers.IO) { session.seek(target) }
+        seekLinearLocalFrame(target)
     }
 
     fun seekRelativeSeconds(deltaSec: Int) {
@@ -2352,13 +3414,17 @@ class DesktopPlayerController(
         if (!st.active || st.totalFrames <= 0L || session.uninterruptible || !st.linear) return
         val sr = st.sampleRate.takeIf { it > 0 } ?: 48_000
         val target = (st.positionFrames + deltaSec.toLong() * sr).coerceIn(0L, st.totalFrames)
-        scope.launch(Dispatchers.IO) { session.seek(target) }
+        seekLinearLocalFrame(target)
     }
 
     fun skipNext() {
         if (session.uninterruptible) return
+        topUpDynamicQueueIfNeeded()
         when (val step = queue.next()) {
-            is LinearQueue.StepResult.Play -> openLinearEntry(step.entry)
+            is LinearQueue.StepResult.Play -> {
+                topUpDynamicQueueIfNeeded()
+                openLinearEntry(step.entry)
+            }
             is LinearQueue.StepResult.RestartCurrent -> queue.snapshot().current?.let { openLinearEntry(it) }
             is LinearQueue.StepResult.Ended -> Unit
         }
@@ -2381,24 +3447,43 @@ class DesktopPlayerController(
 
     fun setAbLoopA() {
         val st = session.state.value
-        if (!st.active || !st.linear || st.totalFrames <= 0L) return
-        _abLoopStartFrame.value = st.positionFrames.coerceIn(0L, st.totalFrames)
-        _abLoopEndFrame.value = null
+        if (!st.active || !st.linear || st.totalFrames <= 0L || session.uninterruptible) return
+        val pos = st.positionFrames.coerceIn(0L, (st.totalFrames - 1L).coerceAtLeast(0L))
+        _abLoopStartFrame.value = pos
+        val curB = _abLoopEndFrame.value
+        if (curB != null) {
+            if (curB <= pos) _abLoopEndFrame.value = null
+            applyNativeRepeatForCurrentState()
+        }
     }
 
     fun setAbLoopB() {
         val st = session.state.value
-        val a = _abLoopStartFrame.value ?: return
-        if (!st.active || !st.linear || st.totalFrames <= 0L) return
-        val b = st.positionFrames.coerceIn(a + (st.sampleRate.coerceAtLeast(1) / 2L), st.totalFrames)
-        if (b > a) {
-            _abLoopEndFrame.value = b
+        if (!st.active || !st.linear || st.totalFrames <= 0L || session.uninterruptible) return
+        val sr = st.sampleRate.takeIf { it > 0 } ?: 48_000
+        val aFrame = (_abLoopStartFrame.value ?: 0L).coerceIn(0L, (st.totalFrames - 2L).coerceAtLeast(0L))
+        val minEnd = (aFrame + (sr / 4L).coerceAtLeast(1L)).coerceAtMost(st.totalFrames.coerceAtLeast(1L))
+        val pos = st.positionFrames.coerceIn(minEnd, st.totalFrames.coerceAtLeast(minEnd))
+        if (pos <= aFrame) return
+        _abLoopStartFrame.value = aFrame
+        _abLoopEndFrame.value = pos
+        val current = queue.snapshot().current
+        if (supportsNativeAbLoop(current)) {
+            if (activeHasLoopPoints) {
+                session.setLinearFadeWindow(-1L, 0L, st.totalFrames)
+            }
+            session.setLinearRepeat(true, aFrame, pos)
+        }
+        if (st.positionFrames >= pos) {
+            seekLinearLocalFrame(aFrame)
         }
     }
 
     fun clearAbLoop() {
+        if (_abLoopStartFrame.value == null && _abLoopEndFrame.value == null) return
         _abLoopStartFrame.value = null
         _abLoopEndFrame.value = null
+        applyNativeRepeatForCurrentState()
     }
 
     fun startSleepTimerMinutes(minutes: Int) {
@@ -2746,12 +3831,22 @@ class DesktopPlayerController(
         val presetsById = _coursePresets.value.associateBy { it.id }
         val jukeByKey = _jukeboxCatalog.value.allItems.associate { (t, g) -> t.track.key to (t to g) }
         val lang = _strings.value.languageTag
+        val handoverLabel = _strings.value.get("route_handover_outro_next_pre")
         val entries = playlist.courseIds.mapIndexedNotNull { idx, ref ->
             val cfg = playlist.configAt(idx)
+            val nativeEnabled = cfg.nativeTransitionEnabled ?: playlist.nativeTransitionDefault
             val cleanCourse = ref.removePrefix("course:").removeSuffix("_00")
             val explicitPreset = cfg.presetId?.let { presetsById[it] }
             if (explicitPreset != null) {
-                buildPresetEntry(explicitPreset, subtitleOverride = playlist.name)
+                buildPresetEntry(
+                    preset = explicitPreset,
+                    subtitleOverride = playlist.name,
+                    keyOverride = "pl:${playlist.id}:$idx:${explicitPreset.id}",
+                    enableOutgoingHandover = nativeEnabled,
+                    enableIncomingHandover = nativeEnabled,
+                    nativeTransitionOverride = cfg.nativeTransitionEnabled,
+                    handoverSourceLabel = handoverLabel,
+                )
             } else {
                 when {
                     ref.startsWith(PlaylistItemRef.PREFIX_JUKEBOX) -> {
@@ -2793,7 +3888,17 @@ class DesktopPlayerController(
                                 sourceTrackKey = item.track.key,
                             )
                         } ?: courseMedleyCatalog?.forCourse(cleanCourse)?.firstOrNull()
-                            ?.let { buildMedleyEntry(it, subtitleOverride = playlist.name) }
+                            ?.let {
+                                buildMedleyEntry(
+                                    medley = it,
+                                    subtitleOverride = playlist.name,
+                                    keyOverride = "pl:${playlist.id}:$idx:${it.id}",
+                                    enableOutgoingHandover = nativeEnabled,
+                                    enableIncomingHandover = nativeEnabled,
+                                    nativeTransitionOverride = cfg.nativeTransitionEnabled,
+                                    handoverSourceLabel = handoverLabel,
+                                )
+                            }
                     }
                 }
             }
@@ -3477,6 +4582,9 @@ class DesktopPlayerController(
             rebuildDailyRecommendations(_courses.value, _jukeboxCatalog.value)
         }
         applyAudioSettingsToSession(next)
+        if (next.loopPolicy != prev.loopPolicy) {
+            applyLiveNonInteractiveLoopConfig(next.loopPolicy)
+        }
         scope.launch(Dispatchers.IO) { storage.saveSettings(next) }
     }
 
@@ -3533,6 +4641,9 @@ class DesktopPlayerController(
 
     fun shutdown() {
         pollJob?.cancel()
+        gapJob?.cancel()
+        pureFreeRoamDurationJob?.cancel()
+        invalidatePreload()
         session.release()
         DesktopOsBridge.shutdownSmtc()
         scope.cancel()

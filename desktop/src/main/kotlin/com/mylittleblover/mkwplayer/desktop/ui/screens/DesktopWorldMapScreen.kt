@@ -172,14 +172,16 @@ private data class DesktopMapCamera(
 private class DesktopMapTransform private constructor(
     val viewportWidth: Float,
     val viewportHeight: Float,
-    private val imageAspect: Float,
+    val imageAspect: Float,
     val camera: DesktopMapCamera,
     val drawnWidth: Float,
     val drawnHeight: Float,
     val left: Float,
     val top: Float,
-    private val fitPadding: Float,
+    val fitPadding: Float,
 ) {
+    fun withCamera(next: DesktopMapCamera): DesktopMapTransform =
+        create(viewportWidth, viewportHeight, imageAspect, next, fitPadding)
     fun sourcePixelsToScreen(pixels: Float, sourceCanvasWidth: Float): Float =
         if (pixels.isFinite() && pixels > 0f && sourceCanvasWidth.isFinite() && sourceCanvasWidth > 0f) {
             pixels * drawnWidth / sourceCanvasWidth
@@ -320,10 +322,23 @@ fun DesktopWorldMapScreen(
     var routeNameDraft by remember { mutableStateOf("") }
     var editingEdgeIndex by remember { mutableStateOf<Int?>(null) }
 
-    // Resolution-independent Android MapCamera state
+    // Resolution-independent Android MapCamera state with zero-latency live transform ref
     var camera by remember { mutableStateOf(DesktopMapCamera()) }
     var isDragging by remember { mutableStateOf(false) }
-    var lastTransform by remember { mutableStateOf<DesktopMapTransform?>(null) }
+    var animateCamera by remember { mutableStateOf(false) }
+    val liveTransformRef = remember { arrayOfNulls<DesktopMapTransform>(1) }
+
+    fun setCameraImmediate(next: DesktopMapCamera) {
+        animateCamera = false
+        camera = next
+        liveTransformRef[0] = liveTransformRef[0]?.withCamera(next)
+    }
+
+    fun setCameraAnimated(next: DesktopMapCamera) {
+        animateCamera = !reduceMotion
+        camera = next
+        liveTransformRef[0] = liveTransformRef[0]?.withCamera(next)
+    }
 
     // Async load feathered world_map + Nintendo shader road sprites + official spotlight highlight mask
     val worldMapBitmap by produceState<ImageBitmap?>(null, packDir, mapAnchors, connections) {
@@ -461,11 +476,25 @@ fun DesktopWorldMapScreen(
         }
     }
 
-    val directCamera = isDragging || reduceMotion
-    val camSpec = if (directCamera) snap<Float>() else spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
-    val animZoom by animateFloatAsState(camera.zoom, animationSpec = camSpec, label = "map-zoom")
-    val animCenterU by animateFloatAsState(camera.centerU, animationSpec = camSpec, label = "map-u")
-    val animCenterV by animateFloatAsState(camera.centerV, animationSpec = camSpec, label = "map-v")
+    val zoomAnim = remember { Animatable(camera.zoom) }
+    val centerUAnim = remember { Animatable(camera.centerU) }
+    val centerVAnim = remember { Animatable(camera.centerV) }
+    LaunchedEffect(camera, animateCamera, reduceMotion) {
+        if (!animateCamera || reduceMotion) {
+            zoomAnim.snapTo(camera.zoom)
+            centerUAnim.snapTo(camera.centerU)
+            centerVAnim.snapTo(camera.centerV)
+        } else {
+            val spec = spring<Float>(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
+            launch { zoomAnim.animateTo(camera.zoom, spec) }
+            launch { centerUAnim.animateTo(camera.centerU, spec) }
+            launch { centerVAnim.animateTo(camera.centerV, spec) }
+        }
+    }
+    val useDirectCamera = isDragging || !animateCamera || reduceMotion
+    val renderZoom = if (useDirectCamera) camera.zoom else zoomAnim.value
+    val renderCenterU = if (useDirectCamera) camera.centerU else centerUAnim.value
+    val renderCenterV = if (useDirectCamera) camera.centerV else centerVAnim.value
 
     val activeFocusCode = if (isBuilderMode) (lastDraftStop ?: inspectedStage) else inspectedStage
     val infiniteTransition = rememberInfiniteTransition(label = "pin-halo")
@@ -521,37 +550,57 @@ fun DesktopWorldMapScreen(
                     ),
                 )
                 .clipToBounds()
+                .pointerHoverIcon(
+                    PointerIcon(
+                        java.awt.Cursor.getPredefinedCursor(
+                            if (isDragging) java.awt.Cursor.MOVE_CURSOR else java.awt.Cursor.HAND_CURSOR,
+                        ),
+                    ),
+                )
                 .onPointerEvent(PointerEventType.Scroll) { evt ->
                     val change = evt.changes.firstOrNull() ?: return@onPointerEvent
                     val delta = change.scrollDelta.y
-                    val tr = lastTransform ?: return@onPointerEvent
+                    val tr = liveTransformRef[0] ?: return@onPointerEvent
                     if (delta != 0f) {
+                        change.consume()
                         val factor = if (delta < 0f) 1.18f else (1f / 1.18f)
-                        camera = tr.gesture(change.position, Offset.Zero, factor)
+                        setCameraImmediate(tr.gesture(change.position, Offset.Zero, factor))
                     }
                 }
                 .pointerInput(Unit) {
                     detectTapGestures(
                         onDoubleTap = { tapOffset ->
-                            val tr = lastTransform ?: return@detectTapGestures
-                            camera = if (camera.zoom >= 2.1f) {
+                            val tr = liveTransformRef[0] ?: return@detectTapGestures
+                            val next = if (tr.camera.zoom >= 2.1f) {
                                 DesktopMapCamera()
                             } else {
-                                val targetZoom = (camera.zoom * 2.1f).coerceIn(1.9f, DesktopMapTransform.MAX_ZOOM)
-                                tr.gesture(tapOffset, Offset.Zero, targetZoom / camera.zoom)
+                                val targetZoom = (tr.camera.zoom * 2.1f).coerceIn(1.9f, DesktopMapTransform.MAX_ZOOM)
+                                tr.gesture(tapOffset, Offset.Zero, targetZoom / tr.camera.zoom)
                             }
+                            setCameraAnimated(next)
                         },
                     )
                 }
                 .pointerInput(Unit) {
                     detectDragGestures(
-                        onDragStart = { isDragging = true },
+                        onDragStart = {
+                            // Catch any in-flight programmatic animation cleanly at its exact live position!
+                            val caught = if (animateCamera) {
+                                DesktopMapCamera(zoomAnim.value, centerUAnim.value, centerVAnim.value)
+                            } else {
+                                camera
+                            }
+                            isDragging = true
+                            setCameraImmediate(caught)
+                        },
                         onDragEnd = { isDragging = false },
                         onDragCancel = { isDragging = false },
                         onDrag = { change, dragAmount ->
                             change.consume()
-                            val tr = lastTransform ?: return@detectDragGestures
-                            camera = tr.gesture(change.position, dragAmount, 1f)
+                            val tr = liveTransformRef[0] ?: return@detectDragGestures
+                            val next = tr.gesture(change.position, dragAmount, 1f)
+                            camera = next
+                            liveTransformRef[0] = tr.withCamera(next)
                         },
                     )
                 },
@@ -569,10 +618,10 @@ fun DesktopWorldMapScreen(
                 viewportWidth = constraints.maxWidth.toFloat(),
                 viewportHeight = constraints.maxHeight.toFloat(),
                 imageAspect = imageAspect,
-                camera = DesktopMapCamera(animZoom, animCenterU, animCenterV),
+                camera = DesktopMapCamera(renderZoom, renderCenterU, renderCenterV),
                 fitPadding = fitPaddingPx,
             )
-            lastTransform = DesktopMapTransform.create(
+            liveTransformRef[0] = DesktopMapTransform.create(
                 viewportWidth = constraints.maxWidth.toFloat(),
                 viewportHeight = constraints.maxHeight.toFloat(),
                 imageAspect = imageAspect,
@@ -875,8 +924,8 @@ fun DesktopWorldMapScreen(
                         visualSize = 34.dp,
                         iconSize = 19.dp,
                         onClick = {
-                            val tr = lastTransform ?: return@MkwIconButton
-                            camera = tr.gesture(Offset(tr.viewportWidth / 2f, tr.viewportHeight / 2f), Offset.Zero, 1.3f)
+                            val tr = liveTransformRef[0] ?: return@MkwIconButton
+                            setCameraAnimated(tr.gesture(Offset(tr.viewportWidth / 2f, tr.viewportHeight / 2f), Offset.Zero, 1.3f))
                         },
                     )
                     MkwIconButton(
@@ -886,8 +935,8 @@ fun DesktopWorldMapScreen(
                         visualSize = 34.dp,
                         iconSize = 19.dp,
                         onClick = {
-                            val tr = lastTransform ?: return@MkwIconButton
-                            camera = tr.gesture(Offset(tr.viewportWidth / 2f, tr.viewportHeight / 2f), Offset.Zero, 1f / 1.3f)
+                            val tr = liveTransformRef[0] ?: return@MkwIconButton
+                            setCameraAnimated(tr.gesture(Offset(tr.viewportWidth / 2f, tr.viewportHeight / 2f), Offset.Zero, 1f / 1.3f))
                         },
                     )
                     MkwIconButton(
@@ -895,7 +944,7 @@ fun DesktopWorldMapScreen(
                         contentDescription = str("map_reset"),
                         visualSize = 34.dp,
                         iconSize = 18.dp,
-                        onClick = { camera = DesktopMapCamera() },
+                        onClick = { setCameraAnimated(DesktopMapCamera()) },
                     )
                 }
             }
@@ -1203,11 +1252,11 @@ fun DesktopWorldMapScreen(
                                             val pts = route.stops.mapNotNull { st ->
                                                 mapAnchors?.stageTolerant(st.stageCode)?.let { Offset(it.u, it.v) }
                                             }
-                                            lastTransform?.let { tr ->
-                                                camera = tr.fitTo(pts, padding = 48f)
+                                            liveTransformRef[0]?.let { tr ->
+                                                setCameraAnimated(tr.fitTo(pts, padding = 48f))
                                             }
                                         } else {
-                                            camera = DesktopMapCamera()
+                                            setCameraAnimated(DesktopMapCamera())
                                         }
                                     },
                                     selected = isSelected,
