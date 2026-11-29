@@ -23,10 +23,10 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
@@ -38,8 +38,8 @@ jobs:
           $tools = "$env:RUNNER_TEMP\tools"
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
 
-          # Download LLVM-MinGW UCRT x86_64 (includes WinRT/SMTC headers & static runtime)
-          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20250402/llvm-mingw-20250402-ucrt-x86_64.zip" -OutFile "$tools\llvm-mingw.zip"
+          # Download LLVM-MinGW UCRT x86_64 (includes fixed WinRT/SMTC headers & static runtime)
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-x86_64.zip" -OutFile "$tools\llvm-mingw.zip"
           Expand-Archive -Path "$tools\llvm-mingw.zip" -DestinationPath $tools -Force
           $mingwDir = (Get-ChildItem "$tools\llvm-mingw-*" -Directory | Select-Object -First 1).FullName
 
@@ -86,7 +86,7 @@ jobs:
           Compress-Archive -Path "desktop\build\compose\binaries\main\app\JukeKart\*" `
             -DestinationPath "JukeKart-Desktop-win64-portable.zip" -Force
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: JukeKart-Desktop-win64-portable
           path: JukeKart-Desktop-win64-portable.zip
@@ -94,10 +94,10 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'

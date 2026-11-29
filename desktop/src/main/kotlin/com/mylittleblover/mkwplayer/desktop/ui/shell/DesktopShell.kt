@@ -920,6 +920,28 @@ private fun DesktopTransportDock(
 ) {
     val cover = rememberPackArtwork(packDir, nowPlaying.artworkCandidates)
     val isFav = nowPlaying.trackKey != null && nowPlaying.trackKey in favorites
+    var scrubbing by remember(nowPlaying.trackKey) { mutableStateOf(false) }
+    var scrubFraction by remember(nowPlaying.trackKey) { mutableStateOf(0f) }
+    var pendingSeek by remember(nowPlaying.trackKey) { mutableStateOf<Float?>(null) }
+
+    LaunchedEffect(nowPlaying.fraction, pendingSeek) {
+        val target = pendingSeek ?: return@LaunchedEffect
+        if (kotlin.math.abs(nowPlaying.fraction - target) < 0.02f) {
+            pendingSeek = null
+        }
+    }
+    LaunchedEffect(pendingSeek) {
+        if (pendingSeek != null) {
+            kotlinx.coroutines.delay(1500L)
+            pendingSeek = null
+        }
+    }
+
+    val displayedProgress = when {
+        scrubbing -> scrubFraction
+        pendingSeek != null -> pendingSeek!!
+        else -> nowPlaying.fraction
+    }
     val activeMarkers = remember(markers, nowPlaying.trackKey, nowPlaying.durationMs, abStartFrame, abEndFrame, nowPlaying.totalFrames) {
         buildList {
             if (abStartFrame != null && nowPlaying.totalFrames > 0L) {
@@ -954,11 +976,21 @@ private fun DesktopTransportDock(
                 SmoothProgressIndicator(progress = frac, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), barHeight = 5.dp)
             } else {
                 MkwSlider(
-                    value = nowPlaying.fraction,
-                    onValueChange = { controller.seekToFraction(it) },
+                    value = displayedProgress,
+                    onValueChange = { fraction ->
+                        scrubbing = true
+                        scrubFraction = fraction.coerceIn(0f, 1f)
+                    },
+                    onValueChangeFinished = {
+                        val target = scrubFraction
+                        pendingSeek = target
+                        scrubbing = false
+                        controller.seekToFraction(target)
+                    },
                     enabled = nowPlaying.active && nowPlaying.totalFrames > 0L,
                     showThumb = nowPlaying.active && nowPlaying.totalFrames > 0L,
                     smoothProgress = true,
+                    snapImmediate = scrubbing || pendingSeek != null,
                     resetKey = nowPlaying.trackKey,
                     specialStyle = nowPlaying.specialStyle,
                     markers = activeMarkers,
@@ -1166,7 +1198,12 @@ private fun DesktopTransportDock(
                     val sr = interactiveUi.transportRate.coerceAtLeast(1)
                     "${formatMillisMmSs((interactiveUi.sourceFrame ?: 0L) * 1000L / sr)} / ${formatMillisMmSs((interactiveUi.sourceFrames ?: 0L) * 1000L / sr)}"
                 } else {
-                    "${formatMillisMmSs(nowPlaying.positionMs)} / ${formatMillisMmSs(nowPlaying.durationMs)}"
+                    val displayPosMs = if (scrubbing || pendingSeek != null) {
+                        (nowPlaying.durationMs * displayedProgress).toLong()
+                    } else {
+                        nowPlaying.positionMs
+                    }
+                    "${formatMillisMmSs(displayPosMs)} / ${formatMillisMmSs(nowPlaying.durationMs)}"
                 }
                 Text(
                     text = timeLabel,

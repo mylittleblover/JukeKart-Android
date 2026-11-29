@@ -78,7 +78,7 @@ class DesktopNativeSmokeTest {
             ZipFile(pack).use { zip ->
                 // 1) Test real BWAV file-path streaming decode via DesktopAudioEngineBinder + player2_engine
                 val bwavEntry = zip.entries().asSequence()
-                    .first { it.name.startsWith("audio/") && it.size in 50_000L..1_500_000L }
+                    .first { it.name.startsWith("audio/") && it.size in 250_000L..1_500_000L }
                 val sha256 = bwavEntry.name.removePrefix("audio/")
                 val bwavFile = File(tempDir, "$sha256.bwav")
                 zip.getInputStream(bwavEntry).use { input ->
@@ -101,6 +101,24 @@ class DesktopNativeSmokeTest {
                     }
                     println("Real BWAV ($sha256) decoded max amplitude = $maxAbs")
                     assertTrue("Expected audible PCM from real BWAV, got silence ($maxAbs)", maxAbs > 1e-4f)
+
+                    // Verify native linear seek lands accurately forward and backward without drifting
+                    val target1 = 48_000L
+                    assertEquals(AudioEngine.STATUS_OK, engine.seek(target1))
+                    engine.render(1024)
+                    val snap1 = requireNotNull(engine.snapshot())
+                    assertTrue(
+                        "Seek forward landed off-target: expected ~${target1 + 1024L}, got ${snap1[1]}",
+                        abs(snap1[1] - (target1 + 1024L)) < 4096L,
+                    )
+                    val target2 = 12_000L
+                    assertEquals(AudioEngine.STATUS_OK, engine.seek(target2))
+                    engine.render(1024)
+                    val snap2 = requireNotNull(engine.snapshot())
+                    assertTrue(
+                        "Seek backward landed off-target: expected ~${target2 + 1024L}, got ${snap2[1]}",
+                        abs(snap2[1] - (target2 + 1024L)) < 4096L,
+                    )
                 } finally {
                     engine.close()
                 }
@@ -135,6 +153,13 @@ class DesktopNativeSmokeTest {
                         }
                         println("Ceremony video decoded frame at 15s: non-black sampled pixels = $nonZeroBytes")
                         assertTrue("Expected visible non-black video pixels at t=15s", nonZeroBytes > 100)
+
+                        // Verify seeking & decoding past video EOF (e.g. 68s video while 72.5s audio tail finishes)
+                        // never passes an unref'd AV_PIX_FMT_NONE frame into libswscale or aborts.
+                        val rcEnd = DesktopNativeBridge.videoDecodeAt(handle, info.durationMs + 5_000L, bgra)
+                        assertTrue("Expected clean frame (1) or EOF (2) past video end, got rc=$rcEnd", rcEnd == 1 || rcEnd == 2)
+                        val rcAfterEof = DesktopNativeBridge.videoDecodeAt(handle, info.durationMs + 6_000L, bgra)
+                        assertEquals("Expected clean EOF (2) after stream end", 2, rcAfterEof)
                     } finally {
                         DesktopNativeBridge.videoClose(handle)
                     }

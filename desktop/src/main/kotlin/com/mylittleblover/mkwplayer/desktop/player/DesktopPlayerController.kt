@@ -527,6 +527,11 @@ class DesktopPlayerController(
     private var preloadJob: Job? = null
     private var gapJob: Job? = null
     private var pureFreeRoamDurationJob: Job? = null
+    private val seekEpoch = AtomicLong(0L)
+    private var seekJob: Job? = null
+
+    @Volatile
+    private var pendingSeekLocalFrame: Long? = null
 
     @Volatile
     private var preparedNext: PreparedNextEntry? = null
@@ -670,7 +675,8 @@ class DesktopPlayerController(
             seekLinearLocalFrame(abStart)
         }
 
-        val posMs = EngineSnapshot.framesToMillis(st.positionFrames, st.sampleRate)
+        val posFrames = pendingSeekLocalFrame ?: st.positionFrames
+        val posMs = EngineSnapshot.framesToMillis(posFrames, st.sampleRate)
         val staffCue = DesktopStaffCreditsTheme.resolveCue(activeTrackKey, activeTrackSha, posMs)
 
         if (_ceremonyVisible.value && !_ceremonyPreviewOnly.value && st.naturalEnd) {
@@ -697,7 +703,7 @@ class DesktopPlayerController(
             assetSha256 = if (isInteractiveLoaded || st.active) activeTrackSha else null,
             courseCode = if (isInteractiveLoaded || st.active) activeCourseCode else null,
             artworkCandidates = if (isInteractiveLoaded || st.active) activeArtworkCandidates else emptyList(),
-            positionFrames = if (st.active) st.positionFrames else 0L,
+            positionFrames = if (st.active) posFrames else 0L,
             totalFrames = if (st.active) st.totalFrames else 0L,
             sampleRate = st.sampleRate.takeIf { it > 0 } ?: 48_000,
             specialStyle = staffCue?.style,
@@ -2517,7 +2523,15 @@ class DesktopPlayerController(
         openLinearEntry(first)
     }
 
+    private fun cancelActiveSeek() {
+        seekEpoch.incrementAndGet()
+        seekJob?.cancel()
+        seekJob = null
+        pendingSeekLocalFrame = null
+    }
+
     private fun yieldLinearSessionForInteractive() {
+        cancelActiveSeek()
         gapJob?.cancel()
         gapJob = null
         pureFreeRoamDurationJob?.cancel()
@@ -3095,6 +3109,7 @@ class DesktopPlayerController(
         flushOutput: Boolean = true,
     ) {
         val dir = _activePackDir.value ?: return
+        cancelActiveSeek()
         gapJob?.cancel()
         gapJob = null
         clearInteractiveState()
@@ -3366,6 +3381,7 @@ class DesktopPlayerController(
         }
         clearInteractiveState()
         clearAbLoop()
+        cancelActiveSeek()
         gapJob?.cancel()
         gapJob = null
         pureFreeRoamDurationJob?.cancel()
@@ -3399,7 +3415,28 @@ class DesktopPlayerController(
             else -> clamped
         }
         val effectiveTarget = (activeWindow?.originTransportFrame ?: 0L) + localTarget
-        scope.launch(Dispatchers.IO) { session.seek(effectiveTarget) }
+        pendingSeekLocalFrame = localTarget
+        _nowPlaying.value = _nowPlaying.value.copy(positionFrames = localTarget)
+        if (seekJob?.isActive == true) {
+            session.updatePendingSeek(effectiveTarget)
+            return
+        }
+        val epoch = seekEpoch.incrementAndGet()
+        seekJob = scope.launch {
+            try {
+                val sought = session.seekAsync(effectiveTarget, ioDispatcher = Dispatchers.IO)
+                if (epoch == seekEpoch.get() && sought.active) {
+                    _nowPlaying.value = _nowPlaying.value.copy(
+                        positionFrames = sought.positionFrames,
+                        totalFrames = sought.totalFrames,
+                    )
+                }
+            } finally {
+                if (epoch == seekEpoch.get()) {
+                    pendingSeekLocalFrame = null
+                }
+            }
+        }
     }
 
     fun seekToFraction(fraction: Float) {
@@ -4641,6 +4678,7 @@ class DesktopPlayerController(
 
     fun shutdown() {
         pollJob?.cancel()
+        cancelActiveSeek()
         gapJob?.cancel()
         pureFreeRoamDurationJob?.cancel()
         invalidatePreload()

@@ -44,6 +44,7 @@ import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberWindowState
 import com.mylittleblover.player2.platform.audio.DesktopNativeBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
@@ -168,26 +169,39 @@ fun DesktopCeremonyStage(
                         val rc = withContext(Dispatchers.IO) {
                             DesktopNativeBridge.videoDecodeAt(handle, targetMs, directBuf)
                         }
-                        if (rc == 1) {
-                            directBuf.rewind()
-                            directBuf.get(managedBytes)
-                            val skiaImg = SkiaImage.makeRaster(imageInfo, managedBytes, rowBytes)
-                            currentFrame = skiaImg.toComposeImageBitmap()
-                            lastDecodedMs = targetMs
-                            if (!videoReady) videoReady = true
-                        } else if (rc == 0) {
-                            videoCompleted = true
-                            break
-                        } else {
-                            useFallbackCanvas = true
-                            videoReady = true
-                            break
+                        when (rc) {
+                            1 -> {
+                                directBuf.rewind()
+                                directBuf.get(managedBytes)
+                                val skiaImg = SkiaImage.makeRaster(imageInfo, managedBytes, rowBytes)
+                                currentFrame = skiaImg.toComposeImageBitmap()
+                                lastDecodedMs = targetMs
+                                if (!videoReady) videoReady = true
+                            }
+                            0 -> {
+                                // Current frame on screen is still synchronized with audio clock; keep displaying it.
+                                lastDecodedMs = targetMs
+                            }
+                            2 -> {
+                                // Clean EOF: keep showing the final frame while the black fade-out & audio tail finish.
+                                videoCompleted = true
+                                break
+                            }
+                            else -> {
+                                if (!videoReady) {
+                                    useFallbackCanvas = true
+                                    videoReady = true
+                                } else {
+                                    videoCompleted = true
+                                }
+                                break
+                            }
                         }
                     }
                     delay(16L)
                 }
             } finally {
-                withContext(Dispatchers.IO) {
+                withContext(NonCancellable + Dispatchers.IO) {
                     DesktopNativeBridge.videoClose(handle)
                 }
             }

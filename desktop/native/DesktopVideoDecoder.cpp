@@ -20,7 +20,8 @@ struct DesktopVideoDecoder::Impl {
     AVFormatContext* fmt{nullptr};
     AVCodecContext* codec{nullptr};
     SwsContext* sws{nullptr};
-    AVFrame* frame{nullptr};
+    AVFrame* decodeFrame{nullptr};
+    AVFrame* lastGoodFrame{nullptr};
     AVPacket* packet{nullptr};
     int streamIndex{-1};
     int width{0};
@@ -33,7 +34,8 @@ struct DesktopVideoDecoder::Impl {
 
     void reset() noexcept {
         if (packet) { av_packet_free(&packet); packet = nullptr; }
-        if (frame) { av_frame_free(&frame); frame = nullptr; }
+        if (decodeFrame) { av_frame_free(&decodeFrame); decodeFrame = nullptr; }
+        if (lastGoodFrame) { av_frame_free(&lastGoodFrame); lastGoodFrame = nullptr; }
         if (sws) { sws_freeContext(sws); sws = nullptr; }
         if (codec) { avcodec_free_context(&codec); codec = nullptr; }
         if (fmt) { avformat_close_input(&fmt); fmt = nullptr; }
@@ -55,12 +57,22 @@ struct DesktopVideoDecoder::Impl {
     }
 
     bool readNextVideoFrame() noexcept {
+        if (!codec || !fmt || !decodeFrame || !lastGoodFrame || !packet) return false;
         while (true) {
-            int ret = avcodec_receive_frame(codec, frame);
+            int ret = avcodec_receive_frame(codec, decodeFrame);
             if (ret == 0) {
-                hasFrame = true;
-                lastPtsMs = framePtsMs(frame);
-                return true;
+                if (decodeFrame->width > 0 &&
+                    decodeFrame->height > 0 &&
+                    decodeFrame->format != AV_PIX_FMT_NONE &&
+                    decodeFrame->data[0] != nullptr) {
+                    av_frame_unref(lastGoodFrame);
+                    av_frame_move_ref(lastGoodFrame, decodeFrame);
+                    hasFrame = true;
+                    lastPtsMs = framePtsMs(lastGoodFrame);
+                    return true;
+                }
+                av_frame_unref(decodeFrame);
+                continue;
             }
             if (ret == AVERROR_EOF) {
                 eof = true;
@@ -86,19 +98,23 @@ struct DesktopVideoDecoder::Impl {
     }
 
     bool writeFrameBgra(std::uint8_t* bgraOut, std::size_t bgraCapacity) noexcept {
-        if (!hasFrame || !bgraOut || width <= 0 || height <= 0) return false;
+        if (!hasFrame || !lastGoodFrame || !bgraOut || width <= 0 || height <= 0) return false;
+        if (lastGoodFrame->width <= 0 || lastGoodFrame->height <= 0 ||
+            lastGoodFrame->format == AV_PIX_FMT_NONE || !lastGoodFrame->data[0]) {
+            return false;
+        }
         const std::size_t needed = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
         if (bgraCapacity < needed) return false;
         sws = sws_getCachedContext(
             sws,
-            frame->width, frame->height, static_cast<AVPixelFormat>(frame->format),
+            lastGoodFrame->width, lastGoodFrame->height, static_cast<AVPixelFormat>(lastGoodFrame->format),
             width, height, AV_PIX_FMT_BGRA,
             SWS_BILINEAR, nullptr, nullptr, nullptr
         );
         if (!sws) return false;
         uint8_t* dstSlice[4] = { bgraOut, nullptr, nullptr, nullptr };
         int dstStride[4] = { width * 4, 0, 0, 0 };
-        sws_scale(sws, frame->data, frame->linesize, 0, frame->height, dstSlice, dstStride);
+        sws_scale(sws, lastGoodFrame->data, lastGoodFrame->linesize, 0, lastGoodFrame->height, dstSlice, dstStride);
         return true;
     }
 };
@@ -139,11 +155,20 @@ bool DesktopVideoDecoder::open(const char* utf8Path) noexcept {
         impl_->reset();
         return false;
     }
-    impl_->width = impl_->codec->width;
-    impl_->height = impl_->codec->height;
-    if (impl_->width <= 0 || impl_->height <= 0) {
+    const int srcW = impl_->codec->width;
+    const int srcH = impl_->codec->height;
+    if (srcW <= 0 || srcH <= 0) {
         impl_->reset();
         return false;
+    }
+    // Cap software-scaled BGRA upload dimensions to 1080p so 1440p/4K ceremony videos stay light on RAM & CPU.
+    if (srcW > 1920 || srcH > 1080) {
+        const double scale = std::min(1920.0 / static_cast<double>(srcW), 1080.0 / static_cast<double>(srcH));
+        impl_->width = std::max(2, (static_cast<int>(std::lround(srcW * scale)) / 2) * 2);
+        impl_->height = std::max(2, (static_cast<int>(std::lround(srcH * scale)) / 2) * 2);
+    } else {
+        impl_->width = srcW;
+        impl_->height = srcH;
     }
     if (st->duration != AV_NOPTS_VALUE && st->duration > 0) {
         impl_->durationMs = static_cast<std::int64_t>(std::llround(static_cast<double>(st->duration) * av_q2d(st->time_base) * 1000.0));
@@ -152,9 +177,10 @@ bool DesktopVideoDecoder::open(const char* utf8Path) noexcept {
     } else {
         impl_->durationMs = 68000;
     }
-    impl_->frame = av_frame_alloc();
+    impl_->decodeFrame = av_frame_alloc();
+    impl_->lastGoodFrame = av_frame_alloc();
     impl_->packet = av_packet_alloc();
-    if (!impl_->frame || !impl_->packet) {
+    if (!impl_->decodeFrame || !impl_->lastGoodFrame || !impl_->packet) {
         impl_->reset();
         return false;
     }
@@ -173,15 +199,27 @@ int DesktopVideoDecoder::decodeFrameAt(std::int64_t targetMs, std::uint8_t* bgra
     if (!impl_ || !impl_->fmt || !impl_->codec) return -1;
     if (targetMs < 0) targetMs = 0;
 
-    // If user jumped backwards or far ahead (> 2.5s), seek cleanly to nearest keyframe.
-    const bool needSeek = impl_->hasFrame && (targetMs + 120 < impl_->lastPtsMs || targetMs > impl_->lastPtsMs + 2500);
+    // Return values:
+    //  1 = fresh BGRA frame written to bgraOut
+    //  0 = existing frame is still synchronized with targetMs
+    //  2 = end of video stream reached cleanly (caller should keep showing last frame)
+    // -1 = decode error
+
+    // If caller jumped backwards or far ahead (> 2.5s), seek cleanly to nearest keyframe.
+    const bool needSeek = impl_->hasFrame && (targetMs + 120 < impl_->lastPtsMs || (!impl_->eof && targetMs > impl_->lastPtsMs + 2500));
     if (needSeek) {
-        const std::int64_t seekTs = av_rescale_q(targetMs, AVRational{1, 1000}, impl_->timeBase);
+        const std::int64_t clampedSeekMs = impl_->durationMs > 0 ? std::min(targetMs, impl_->durationMs) : targetMs;
+        const std::int64_t seekTs = av_rescale_q(clampedSeekMs, AVRational{1, 1000}, impl_->timeBase);
         av_seek_frame(impl_->fmt, impl_->streamIndex, seekTs, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(impl_->codec);
+        av_frame_unref(impl_->lastGoodFrame);
         impl_->hasFrame = false;
         impl_->lastPtsMs = -1;
         impl_->eof = false;
+    }
+
+    if (impl_->eof) {
+        return 2;
     }
 
     if (impl_->hasFrame && impl_->lastPtsMs >= targetMs - 8) {
@@ -192,15 +230,16 @@ int DesktopVideoDecoder::decodeFrameAt(std::int64_t targetMs, std::uint8_t* bgra
     int guard = 0;
     while (guard++ < 180) {
         if (!impl_->readNextVideoFrame()) {
-            if (decodedAny) break;
-            return -1;
+            break;
         }
         decodedAny = true;
         if (impl_->lastPtsMs >= targetMs - 8) break;
     }
 
-    if (!decodedAny) return impl_->eof ? -1 : 0;
-    return impl_->writeFrameBgra(bgraOut, bgraCapacity) ? 1 : -1;
+    if (decodedAny) {
+        return impl_->writeFrameBgra(bgraOut, bgraCapacity) ? 1 : -1;
+    }
+    return impl_->eof ? 2 : 0;
 }
 
 #else

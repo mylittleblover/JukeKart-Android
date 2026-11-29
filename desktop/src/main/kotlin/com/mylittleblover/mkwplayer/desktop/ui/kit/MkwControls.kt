@@ -636,7 +636,7 @@ fun MkwSlider(
     val latestSteps by rememberUpdatedState(steps)
 
     val smoothAnimatable = remember(resetKey) { Animatable(rawTargetFraction) }
-    LaunchedEffect(smoothProgress, rawTargetFraction, dragging, snapImmediate, reduceMotion, resetKey) {
+    LaunchedEffect(smoothProgress, rawTargetFraction, dragFraction, dragging, snapImmediate, reduceMotion, resetKey) {
         if (!smoothProgress) return@LaunchedEffect
         val target = if (dragging) dragFraction else rawTargetFraction
         if (dragging || snapImmediate || reduceMotion) {
@@ -645,23 +645,18 @@ fun MkwSlider(
             val current = smoothAnimatable.value
             val delta = target - current
             when {
-                delta < -0.04f -> {
-                    smoothAnimatable.animateTo(
-                        targetValue = target,
-                        animationSpec = tween(durationMillis = 280, easing = AppMotion.easeOut),
-                    )
+                delta < -0.04f || delta > 0.08f -> {
+                    // Explicit seek or loop wrap: jump smoothly without flying from a stale position
+                    smoothAnimatable.snapTo(target)
                 }
-                delta >= -0.005f && delta < 0.08f -> {
+                delta >= -0.005f -> {
                     smoothAnimatable.animateTo(
                         targetValue = target,
                         animationSpec = tween(durationMillis = AppMotion.duration, easing = LinearEasing),
                     )
                 }
                 else -> {
-                    smoothAnimatable.animateTo(
-                        targetValue = target,
-                        animationSpec = tween(durationMillis = 180, easing = AppMotion.easeOut),
-                    )
+                    smoothAnimatable.snapTo(target)
                 }
             }
         }
@@ -669,8 +664,8 @@ fun MkwSlider(
 
     val displayedFraction = when {
         dragging -> dragFraction
-        smoothProgress -> smoothAnimatable.value
-        else -> rawTargetFraction
+        snapImmediate || !smoothProgress -> rawTargetFraction
+        else -> smoothAnimatable.value
     }
     val trackHeight by animateDpAsState(
         targetValue = when {
