@@ -9,6 +9,14 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 #if defined(__ANDROID__)
 #include <sys/prctl.h>
@@ -34,6 +42,10 @@ void SourcePageCache::wakeWorker() noexcept {
     if(workerSleeping_.load(std::memory_order_seq_cst)) {
         ::syscall(SYS_futex,reinterpret_cast<std::uint32_t*>(&wakeSeq_),FUTEX_WAKE_PRIVATE,1,nullptr,nullptr,0);
     }
+#elif defined(_WIN32)
+    if(workerSleeping_.load(std::memory_order_seq_cst)) {
+        ::WakeByAddressSingle(&wakeSeq_);
+    }
 #endif
 }
 void SourcePageCache::waitForWork(std::uint32_t expectedSeq,long timeoutNsec) noexcept {
@@ -42,6 +54,9 @@ void SourcePageCache::waitForWork(std::uint32_t expectedSeq,long timeoutNsec) no
     timeout.tv_sec=timeoutNsec/1000000000L;
     timeout.tv_nsec=timeoutNsec%1000000000L;
     ::syscall(SYS_futex,reinterpret_cast<std::uint32_t*>(&wakeSeq_),FUTEX_WAIT_PRIVATE,expectedSeq,&timeout,nullptr,0);
+#elif defined(_WIN32)
+    const DWORD timeoutMs=static_cast<DWORD>(std::max<long>(1L,(timeoutNsec+999999L)/1000000L));
+    ::WaitOnAddress(&wakeSeq_,&expectedSeq,sizeof(std::uint32_t),timeoutMs);
 #else
     (void)expectedSeq;
     std::this_thread::sleep_for(std::chrono::nanoseconds(timeoutNsec));

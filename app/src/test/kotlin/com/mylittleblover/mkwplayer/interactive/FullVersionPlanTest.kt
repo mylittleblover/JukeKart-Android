@@ -40,8 +40,9 @@ class FullVersionPlanTest {
             assertEquals(G.EntryMode.EntryCue,speedRule.entry)
             assertEquals(G.SyncPoint.NextCustomCue,speedRule.sync)
             assertTrue(p.assetPaths.all { it in bytes })
-            assertContentEquals(p.packet,p.standard!!.packet)
-            assertEquals(p.assetPaths,p.standard.assetPaths)
+            val standard = requireNotNull(p.standard)
+            assertContentEquals(p.packet,standard.packet)
+            assertEquals(p.assetPaths,standard.assetPaths)
         }
     }
 }

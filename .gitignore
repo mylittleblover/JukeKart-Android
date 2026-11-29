@@ -4,9 +4,16 @@ __pycache__/
 .pytest_cache/
 .venv/
 build/
+core/build/
+desktop/build/
 app/build/
 app/build-audit/
 *.apk
+*.msi
+*.exe
+*.dmg
+*.deb
+*.mkwpack
 *.iml
 .idea/
 local.properties

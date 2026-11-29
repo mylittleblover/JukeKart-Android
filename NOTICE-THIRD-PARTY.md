@@ -16,8 +16,10 @@ JukeKart's original source code and built-in original vector artwork are license
 | Game_Music_Emu | 0.6.5 | LGPL-2.1-or-later | `game-music-emu-lgpl-2.1.txt` |
 | emu2413 | via Game_Music_Emu | MIT | `emu2413-mit.txt` |
 | Nuked OPN2 | via Game_Music_Emu | Upstream notice | `nuked-opn2-notice.txt` |
+| miniaudio (Desktop) | `third_party/miniaudio/miniaudio.h` | MIT-0 / Public Domain | Upstream header notice |
+| FFmpeg (Desktop shared DLLs) | 8.1 LGPL win64 shared (`avcodec`, `avformat`, `avutil`, `swscale`, `swresample`) | LGPL-2.1-or-later | Dynamically linked, user-replaceable |
 
-Game_Music_Emu builds as the shared library `libgme.so`. The pinned source and build files are supplied under [`third_party/game-music-emu/`](third_party/game-music-emu/).
+Game_Music_Emu builds as the shared library `libgme.so` (Android) / `libgme.dll` (Windows Desktop). The pinned source and build files are supplied under [`third_party/game-music-emu/`](third_party/game-music-emu/).
 
 ## Maven components
 

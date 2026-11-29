@@ -346,7 +346,7 @@ internal fun AppSettingsScreen(
                         )
                     }
                 } else if (importState.phase == com.mylittleblover.mkwplayer.pack.PackImportPhase.RESUMABLE && importState.checkpoint != null) {
-                    val cp = importState.checkpoint
+                    val cp = requireNotNull(importState.checkpoint)
                     MkwCard(
                         tone = MkwSurfaceTone.RoseTint,
                         selected = true,
@@ -379,7 +379,7 @@ internal fun AppSettingsScreen(
                         }
                     }
                 } else if (importState.phase == com.mylittleblover.mkwplayer.pack.PackImportPhase.PAUSED_NEEDS_REPICK && importState.checkpoint != null) {
-                    val cp = importState.checkpoint
+                    val cp = importState.checkpoint!!
                     MkwCard(
                         tone = MkwSurfaceTone.RoseTint,
                         selected = true,
@@ -412,7 +412,7 @@ internal fun AppSettingsScreen(
                         }
                     }
                 } else if (importState.phase == com.mylittleblover.mkwplayer.pack.PackImportPhase.COMPLETED && importState.changelog != null) {
-                    val cl = importState.changelog
+                    val cl = importState.changelog!!
                     MkwCard(
                         tone = MkwSurfaceTone.White,
                         shape = MkwKitTokens.Shape.control,
@@ -436,9 +436,10 @@ internal fun AppSettingsScreen(
                             style = MkwKitTokens.tabular(MaterialTheme.typography.bodySmall),
                             color = MkwKitTokens.Palette.inkSecondary,
                         )
-                        if (cl.poolStatus == com.mylittleblover.mkwplayer.pack.PoolUpdateStatus.REPLACED && cl.poolDataVersion != null) {
+                        val poolDataVersion = cl.poolDataVersion
+                        if (cl.poolStatus == com.mylittleblover.mkwplayer.pack.PoolUpdateStatus.REPLACED && poolDataVersion != null) {
                             Text(
-                                stringResource(R.string.settings_import_pool_replaced, cl.poolDataVersion, cl.poolEdgeCount),
+                                stringResource(R.string.settings_import_pool_replaced, poolDataVersion, cl.poolEdgeCount),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MkwKitTokens.Palette.crimson,
                             )

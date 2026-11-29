@@ -39,7 +39,7 @@ private const val UNKNOWN_TIME = "--:--"
  * offered a drag gesture for a track of unknown length would send a target the engine cannot
  * address, and the user would see the handle move and nothing happen.
  */
-internal data class TransportRow(
+data class TransportRow(
     /** Elapsed time, `m:ss`, or `--:--` when the position cannot be expressed. */
     val position: String,
     /** Total time, `m:ss`, or `--:--` when the length is unknown. */
@@ -74,7 +74,7 @@ internal data class TransportRow(
  * A negative or absurd position is left to [EngineSnapshot.formatPosition], which reports `--:--`
  * rather than clamping it into a plausible-looking time.
  */
-internal fun transportFor(
+fun transportFor(
     positionFrames: Long,
     totalFrames: Long,
     sampleRate: Int,
@@ -107,7 +107,7 @@ private fun totalLabel(totalFrames: Long, sampleRate: Int): String =
  * but [sectionButtons] makes them opposites for now: the playing section is the one control that
  * would be a no-op if it stayed live.
  */
-internal data class SectionButton(
+data class SectionButton(
     /** Segment index the engine addresses. */
     val segment: Int,
     /** Short label, e.g. `Pre`, `Bridge`, `Outro 01`. */
@@ -167,7 +167,7 @@ private fun sectionSeconds(frames: Long, sampleRate: Int): String =
  * offered at all, and the count is the sentence that tells the user what is wrong. A row that said
  * only "unavailable" would leave the user with a saved version that looks arbitrarily refused.
  */
-internal data class VersionRow(
+data class VersionRow(
     /** [ListeningVersion.id] in its stored, opaque string form. */
     val id: String,
     val name: String,
@@ -203,7 +203,7 @@ internal data class VersionRow(
  * marks nothing; a selection that no longer resolves is the caller's stale state, and inventing a
  * fallback selection here would hide it.
  */
-internal fun versionRows(
+fun versionRows(
     versions: List<ListeningVersion>,
     present: Set<AudioAssetId>,
     selectedId: String?,
@@ -252,7 +252,7 @@ private fun originLabel(version: ListeningVersion): String = when (version.origi
  * [canSave] is true exactly when [problem] is null, so a save button driven by the flag can never
  * be live while the sentence beside it refuses.
  */
-internal data class VersionEditor(
+data class VersionEditor(
     /** The draft name, exactly as typed. Not trimmed or normalised: the stored name is what is shown. */
     val name: String,
     val canSave: Boolean,
@@ -284,7 +284,7 @@ internal data class VersionEditor(
  * readable label, and `ListeningVersion` itself refuses it one step later with a less specific
  * error.
  */
-internal fun editorFor(
+fun editorFor(
     name: String,
     sections: Int,
     repeatsOk: Boolean,
@@ -312,7 +312,7 @@ internal fun editorFor(
  * parts. It is never played, saved or inspected further; it exists so this page cannot state the
  * disclaimer differently from the player.
  */
-internal fun provenanceLine(version: ListeningVersion): String =
+fun provenanceLine(version: ListeningVersion): String =
     FlowPresentation.provenanceLabel(
         StageFlow(
             name = version.name,

@@ -586,9 +586,10 @@ internal class LinearPlaybackCoordinator(
         if (session.uninterruptible) return
         val clamped = targetFrame.coerceAtLeast(0L)
         val activeWindow = activeChainWindows.getOrNull(activeChainIndex)
+        val handoverExit = activeWindow?.handoverExitFrame
         val localTarget = when {
-            activeWindow?.handoverExitFrame != null ->
-                clamped.coerceAtMost((activeWindow.handoverExitFrame - 1L).coerceAtLeast(0L))
+            handoverExit != null ->
+                clamped.coerceAtMost((handoverExit - 1L).coerceAtLeast(0L))
             activeWindow != null && activeWindow.displayTotalFrames > 0L ->
                 clamped.coerceAtMost(activeWindow.displayTotalFrames)
             else -> clamped
@@ -1098,8 +1099,7 @@ internal class LinearPlaybackCoordinator(
         singleLoop: Boolean = false,
         loopConfig: NonInteractiveLoopConfig = _loopConfig.value,
     ): PreparedNextEntry? {
-        if (entry.overlaidOpening != null) {
-            val op = entry.overlaidOpening
+        entry.overlaidOpening?.let { op ->
             val opBytes = readRawBwav(op.op.sha256, packDir)
             val telopBytes = readRawBwav(op.telop.sha256, packDir)
             val compiled = com.mylittleblover.mkwplayer.interactive.ExtraInteractiveCompilers
@@ -1127,8 +1127,7 @@ internal class LinearPlaybackCoordinator(
                 )
             }
         }
-        if (entry.chainedSequence != null) {
-            val chained = entry.chainedSequence
+        entry.chainedSequence?.let { chained ->
             val bytesByStem = buildMap {
                 chained.parts.forEach { part ->
                     if (part.asset.stem !in this) {
@@ -1203,7 +1202,7 @@ internal class LinearPlaybackCoordinator(
                     )
                 }
             }
-            val resolved = entry.courseMedley
+            val resolved = entry.courseMedley ?: return null
             val (filesByStem, fallbackBytesByStem) = resolveStemsOnDisk(
                 resolved.stemDigests.entries.map { it.key to it.value },
                 packDir,
@@ -1367,8 +1366,8 @@ internal class LinearPlaybackCoordinator(
             }
 
             val session = sessionProvider()
-            if (entry.overlaidOpening != null) {
-                val op = entry.overlaidOpening
+            val op = entry.overlaidOpening
+            if (op != null) {
                 openCompiledFlowEntry(
                     entry = entry,
                     session = session,
@@ -1385,8 +1384,8 @@ internal class LinearPlaybackCoordinator(
                 return@launch
             }
 
-            if (entry.chainedSequence != null) {
-                val chained = entry.chainedSequence
+            val chained = entry.chainedSequence
+            if (chained != null) {
                 openCompiledFlowEntry(
                     entry = entry,
                     session = session,
@@ -1408,8 +1407,7 @@ internal class LinearPlaybackCoordinator(
                 return@launch
             }
 
-            if (entry.courseMedley != null) {
-                val resolved = entry.courseMedley
+            entry.courseMedley?.let { resolved ->
                 val chainEntries = if (allowChaining && PlaybackTimers.sleepState.value.mode != SleepTimerMode.AFTER_CURRENT_TRACK) {
                     LinearHandoverPlanner.collectChainEntries(
                         entry,

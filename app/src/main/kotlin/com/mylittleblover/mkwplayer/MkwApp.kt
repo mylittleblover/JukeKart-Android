@@ -1,5 +1,8 @@
 package com.mylittleblover.mkwplayer
 
+import com.mylittleblover.mkwplayer.library.applyBackupToContext
+import com.mylittleblover.mkwplayer.library.exportAllFromContext
+
 import android.content.pm.PackageManager
 import androidx.compose.material.icons.Icons
 import com.mylittleblover.mkwplayer.ui.unpadHorizontal
@@ -3516,7 +3519,8 @@ private fun ConsolePage(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
                                 val remain = com.mylittleblover.mkwplayer.ui.components.formatCountdownMs(ui.interactiveTimer.remainingMs)
-                                val actText = com.mylittleblover.mkwplayer.ui.components.interactiveTimedActionLabel(ui.interactiveTimer.action)
+                                val timerAction = ui.interactiveTimer.action ?: return@Row
+                                val actText = com.mylittleblover.mkwplayer.ui.components.interactiveTimedActionLabel(timerAction)
                                 Text(
                                     text = if (ui.interactiveTimer.pausedByTransport) {
                                         androidx.compose.ui.res.stringResource(R.string.interactive_timer_paused_badge, remain) + " · " + actText

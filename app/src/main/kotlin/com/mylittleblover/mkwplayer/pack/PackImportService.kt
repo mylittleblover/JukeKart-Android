@@ -77,8 +77,9 @@ class PackImportService : Service() {
                         PackImportPhase.PAUSED_NEEDS_REPICK -> {
                             stopForeground(STOP_FOREGROUND_REMOVE)
                             manager.cancel(PROGRESS_NOTIFICATION_ID)
-                            if (state.phase == PackImportPhase.FAILED && !state.errorReason.isNullOrBlank()) {
-                                manager.notify(RESULT_NOTIFICATION_ID, buildErrorNotification(state.errorReason))
+                            val errReason = state.errorReason
+                            if (state.phase == PackImportPhase.FAILED && !errReason.isNullOrBlank()) {
+                                manager.notify(RESULT_NOTIFICATION_ID, buildErrorNotification(errReason))
                             }
                             stopSelf()
                         }

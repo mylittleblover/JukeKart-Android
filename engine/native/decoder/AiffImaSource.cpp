@@ -1,6 +1,7 @@
 #include "decoder/AiffFormat.hpp"
 #include "decoder/EncodedSourceBytes.hpp"
 #include "decoder/ImaAdpcm.hpp"
+#include <cstdlib>
 
 namespace player2::audio {
 namespace {

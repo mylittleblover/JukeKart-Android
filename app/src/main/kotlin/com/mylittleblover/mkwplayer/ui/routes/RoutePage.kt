@@ -97,10 +97,11 @@ internal fun RoutePage(
                     }
                 }
 
-                if (editor.blockingReason != null) {
+                val reason = editor.blockingReason
+                if (reason != null) {
                     // The reason is shown even though the button is also disabled: a disabled control with no
                     // explanation reads as a broken app.
-                    Text(editor.blockingReason, style = MaterialTheme.typography.bodySmall)
+                    Text(reason, style = MaterialTheme.typography.bodySmall)
                 }
                 Button(onClick = onSave, enabled = editor.canSave) { Text("Save this route") }
             }

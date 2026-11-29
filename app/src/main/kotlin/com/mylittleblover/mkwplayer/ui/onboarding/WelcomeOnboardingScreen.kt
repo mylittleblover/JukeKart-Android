@@ -294,7 +294,7 @@ internal fun WelcomeOnboardingScreen(
                                 }
                             }
                             importState.phase == PackImportPhase.RESUMABLE && importState.checkpoint != null -> {
-                                val cp = importState.checkpoint
+                                val cp = importState.checkpoint!!
                                 Text(
                                     text = stringResource(
                                         R.string.settings_import_resumable_hint,
@@ -320,7 +320,7 @@ internal fun WelcomeOnboardingScreen(
                                 )
                             }
                             importState.phase == PackImportPhase.PAUSED_NEEDS_REPICK && importState.checkpoint != null -> {
-                                val cp = importState.checkpoint
+                                val cp = importState.checkpoint!!
                                 Text(
                                     text = stringResource(
                                         R.string.settings_import_repick_hint,
@@ -339,9 +339,10 @@ internal fun WelcomeOnboardingScreen(
                                 )
                             }
                             else -> {
-                                if (importState.phase == PackImportPhase.FAILED && !importState.errorReason.isNullOrBlank()) {
+                                val errReason = importState.errorReason
+                                if (importState.phase == PackImportPhase.FAILED && !errReason.isNullOrBlank()) {
                                     Text(
-                                        text = importState.errorReason,
+                                        text = errReason,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MkwKitTokens.Palette.danger,
                                     )

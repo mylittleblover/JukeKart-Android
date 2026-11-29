@@ -2,15 +2,6 @@ package com.mylittleblover.mkwplayer.audio
 
 import android.content.Context
 
-internal data class AudioExportConfig(
-    /** Persisted Android SAF tree URI (`OpenDocumentTree`), or null for default MediaStore `Music/JukeKart`. */
-    val exportTreeUri: String? = null,
-    /** Human-readable folder label shown in Settings (e.g. `Music/JukeKart` or chosen SAF folder). */
-    val exportDisplayPath: String? = null,
-) {
-    val usesCustomDirectory: Boolean get() = !exportTreeUri.isNullOrBlank()
-}
-
 /**
  * Persists the default destination directory used when exporting rendered flow audio.
  */

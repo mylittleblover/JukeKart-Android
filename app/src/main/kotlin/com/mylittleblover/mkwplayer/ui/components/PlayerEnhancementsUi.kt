@@ -657,9 +657,11 @@ internal fun interactiveTimedActionLabel(action: InteractiveTimedAction): String
         else stringResource(R.string.interactive_timer_action_fade_stop_fmt, action.fadeSeconds)
     InteractiveTimedAction.Advance -> stringResource(R.string.interactive_timer_action_advance)
     InteractiveTimedAction.ToggleFast -> stringResource(R.string.interactive_timer_action_fast)
-    is InteractiveTimedAction.TakeOutro ->
-        if (action.number != null) stringResource(R.string.interactive_timer_action_outro_num_fmt, action.number)
+    is InteractiveTimedAction.TakeOutro -> {
+        val num = action.number
+        if (num != null) stringResource(R.string.interactive_timer_action_outro_num_fmt, num)
         else stringResource(R.string.interactive_timer_action_outro)
+    }
     is InteractiveTimedAction.SelectRegion -> stringResource(R.string.interactive_timer_action_region_fmt, action.label)
     is InteractiveTimedAction.SelectVersion -> stringResource(R.string.interactive_timer_action_version_fmt, action.label)
     InteractiveTimedAction.ToggleSpeakerOverlay -> stringResource(R.string.interactive_timer_action_speaker)
@@ -753,7 +755,8 @@ internal fun InteractiveTimerSheet(
                 color = MkwKitTokens.Palette.inkSecondary,
             )
 
-            if (timer.active && timer.action != null) {
+            val timerAction = timer.action
+            if (timer.active && timerAction != null) {
                 MkwCard(
                     tone = MkwSurfaceTone.RoseTint,
                     selected = true,
@@ -773,7 +776,7 @@ internal fun InteractiveTimerSheet(
                                     stringResource(
                                         R.string.interactive_timer_remaining_fmt,
                                         timeStr,
-                                        interactiveTimedActionLabel(timer.action),
+                                        interactiveTimedActionLabel(timerAction),
                                     )
                                 },
                                 style = MkwKitTokens.tabular(MaterialTheme.typography.titleSmall),
@@ -782,7 +785,7 @@ internal fun InteractiveTimerSheet(
                             )
                             if (timer.pausedByTransport) {
                                 Text(
-                                    text = interactiveTimedActionLabel(timer.action),
+                                    text = interactiveTimedActionLabel(timerAction),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MkwKitTokens.Palette.crimsonDeep,
                                 )

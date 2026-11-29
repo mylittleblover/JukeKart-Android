@@ -52,8 +52,9 @@ class FinalLapFanfarePlanTest {
                 assertEquals(4,versionRules.size)
                 assertTrue(versionRules.all { it.bridge==-1 && it.fadeOut.beats>0 })
             }
-            assertContentEquals(p.packet,p.standard!!.packet)
-            assertEquals(p.assetPaths,p.standard.assetPaths)
+            val standard = requireNotNull(p.standard)
+            assertContentEquals(p.packet,standard.packet)
+            assertEquals(p.assetPaths,standard.assetPaths)
             assertTrue(p.assetPaths.all { it in all })
         }
     }

@@ -22,4 +22,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "MKWPlayer"
 
+include(":core")
 include(":app")
+include(":desktop")

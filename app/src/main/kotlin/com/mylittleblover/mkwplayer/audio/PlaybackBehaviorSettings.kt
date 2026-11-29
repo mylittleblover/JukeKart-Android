@@ -2,13 +2,6 @@ package com.mylittleblover.mkwplayer.audio
 
 import android.content.Context
 
-internal data class PlaybackBehaviorConfig(
-    val segmentSwitchFadeOutMs: Int = 0,
-    val perfectBeatEnabled: Boolean = false,
-    val liveVisualizerEnabled: Boolean = false,
-    val nonInteractiveLoopConfig: NonInteractiveLoopConfig = NonInteractiveLoopConfig.Default,
-)
-
 /**
  * Device-wide interactive/flow playback preferences persisted outside tracks, packs, and routes.
  */

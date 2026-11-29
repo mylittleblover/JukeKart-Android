@@ -1,5 +1,9 @@
 package com.mylittleblover.mkwplayer.player
 
+import com.mylittleblover.mkwplayer.interactive.load
+import com.mylittleblover.mkwplayer.library.fromContext
+import com.mylittleblover.mkwplayer.ui.home.load
+
 import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
@@ -1426,7 +1430,8 @@ internal class PlayerViewModel(application: Application) : AndroidViewModel(appl
             InteractiveTimedAction.Advance -> advancePerformance()
             InteractiveTimedAction.ToggleFast -> toggleFast()
             is InteractiveTimedAction.TakeOutro -> {
-                if (action.number != null) takeOutro(action.number) else takeOutro()
+                val num = action.number
+                if (num != null) takeOutro(num) else takeOutro()
             }
             is InteractiveTimedAction.SelectRegion -> selectMusicRegion(action.region)
             is InteractiveTimedAction.SelectVersion -> selectRecordingVersion(action.version)
@@ -3607,7 +3612,8 @@ internal class PlayerViewModel(application: Application) : AndroidViewModel(appl
         val visibleEntries = entries.filter { entry ->
             val extraId = com.mylittleblover.mkwplayer.ui.home.ExtraMusicCatalog.extraIdFromEntryKey(entry.key)
             val hiddenExtra = extraId != null && !isExtraVisible(extraId, unlocked)
-            val hiddenCourse = entry.courseCode != null && isSpecialStageLocked(entry.courseCode)
+            val courseCode = entry.courseCode
+            val hiddenCourse = courseCode != null && isSpecialStageLocked(courseCode)
             !hiddenExtra && !hiddenCourse
         }
         if (visibleEntries.isEmpty()) return
