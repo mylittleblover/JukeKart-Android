@@ -2,9 +2,21 @@ name: Build JukeKart Desktop
 
 on:
   push:
-    branches: [ main, feat/desktop ]
+    branches: [ main ]
+    paths:
+      - 'core/**'
+      - 'desktop/**'
+      - 'engine/**'
+      - 'third_party/**'
+      - '.github/workflows/desktop-release.yml'
   pull_request:
     branches: [ main ]
+    paths:
+      - 'core/**'
+      - 'desktop/**'
+      - 'engine/**'
+      - 'third_party/**'
+      - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
 
 jobs:
@@ -19,31 +31,45 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Install Ninja & LLVM-MinGW + LGPL FFmpeg
+      - name: Download LLVM-MinGW, zlib & LGPL FFmpeg
         shell: pwsh
         run: |
-          choco install ninja -y
+          $ErrorActionPreference = "Stop"
           $tools = "$env:RUNNER_TEMP\tools"
           New-Item -ItemType Directory -Force -Path $tools | Out-Null
 
-          # Download zlib source for VgzSource
-          Invoke-WebRequest -Uri "https://zlib.net/zlib-1.3.1.tar.gz" -OutFile "$tools\zlib.tar.gz"
-          tar -xf "$tools\zlib.tar.gz" -C $tools
+          # Download LLVM-MinGW UCRT x86_64 (includes WinRT/SMTC headers & static runtime)
+          Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20250402/llvm-mingw-20250402-ucrt-x86_64.zip" -OutFile "$tools\llvm-mingw.zip"
+          Expand-Archive -Path "$tools\llvm-mingw.zip" -DestinationPath $tools -Force
+          $mingwDir = (Get-ChildItem "$tools\llvm-mingw-*" -Directory | Select-Object -First 1).FullName
+
+          # Download zlib 1.3.1 source from official GitHub archive
+          Invoke-WebRequest -Uri "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.zip" -OutFile "$tools\zlib.zip"
+          Expand-Archive -Path "$tools\zlib.zip" -DestinationPath $tools -Force
+          $zlibDir = (Get-ChildItem "$tools\zlib-*" -Directory | Select-Object -First 1).FullName
 
           # Download LGPL FFmpeg win64 shared dev build
           Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl-shared.zip" -OutFile "$tools\ffmpeg.zip"
           Expand-Archive -Path "$tools\ffmpeg.zip" -DestinationPath $tools -Force
           $ffDir = (Get-ChildItem "$tools\ffmpeg-*lgpl-shared" -Directory | Select-Object -First 1).FullName
+
+          "$mingwDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          "MINGW_BIN=$mingwDir\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FFMPEG_ROOT=$ffDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "ZLIB_DIR=$tools\zlib-1.3.1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "ZLIB_DIR=$zlibDir" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build Windows mkw_native.dll
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $ff = ($env:FFMPEG_ROOT -replace '\\','/')
           $zl = ($env:ZLIB_DIR -replace '\\','/')
+          $cc = ("$env:MINGW_BIN\clang.exe" -replace '\\','/')
+          $cxx = ("$env:MINGW_BIN\clang++.exe" -replace '\\','/')
           cmake -S desktop/native -B desktop/build/native-win64 -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER="$cc" `
+            -DCMAKE_CXX_COMPILER="$cxx" `
             -DZLIB_SOURCE_DIR="$zl" `
             -DFFMPEG_ROOT="$ff"
           cmake --build desktop/build/native-win64 --parallel
@@ -51,10 +77,12 @@ jobs:
       - name: Run Core & Desktop Tests + Package Portable Windows Build
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           .\gradlew.bat :core:compileKotlin :desktop:test :desktop:createDistributable `
             "-PdesktopNativeDir=$PWD\desktop\build\native-win64" `
             "-PffmpegBinDir=$env:FFMPEG_ROOT\bin" `
             --console=plain
+          Set-Content -Path "desktop\build\compose\binaries\main\app\JukeKart\portable.flag" -Value "portable" -Encoding Ascii
           Compress-Archive -Path "desktop\build\compose\binaries\main\app\JukeKart\*" `
             -DestinationPath "JukeKart-Desktop-win64-portable.zip" -Force
 
