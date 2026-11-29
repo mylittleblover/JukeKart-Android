@@ -69,19 +69,26 @@ object DesktopNativeBridge {
         if (nativeDir != null) {
             if (isWindows) {
                 // Pre-load LGPL shared dependencies in topological order before mkw_native.dll
-                val deps = listOf(
-                    "avutil-60.dll",
-                    "swresample-6.dll",
-                    "swscale-9.dll",
-                    "avcodec-62.dll",
-                    "avformat-62.dll",
-                    "libgme.dll",
+                // (match FFmpeg DLLs by prefix so any ABI version—8.x, 9.x, master—loads cleanly).
+                val dllFiles = nativeDir.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".dll", ignoreCase = true) }
+                    .orEmpty()
+                val depPrefixes = listOf(
+                    "avutil-",
+                    "swresample-",
+                    "swscale-",
+                    "avcodec-",
+                    "avformat-",
                 )
-                for (dep in deps) {
-                    val f = File(nativeDir, dep)
-                    if (f.isFile) {
-                        System.load(f.absolutePath)
-                    }
+                for (prefix in depPrefixes) {
+                    dllFiles
+                        .filter { it.name.startsWith(prefix, ignoreCase = true) }
+                        .sortedBy { it.name }
+                        .forEach { System.load(it.absolutePath) }
+                }
+                val gmeDll = File(nativeDir, "libgme.dll")
+                if (gmeDll.isFile) {
+                    System.load(gmeDll.absolutePath)
                 }
             } else {
                 val gmeLib = File(nativeDir, if (isMac) "libgme.dylib" else "libgme.so")

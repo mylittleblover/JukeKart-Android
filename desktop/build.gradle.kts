@@ -72,19 +72,22 @@ val stageNativeLibs by tasks.registering {
                 File(project.rootDir.parentFile, "_toolchain/ffmpeg-win64-lgpl-shared/bin"),
             ).firstOrNull { it.isDirectory }
         if (ffBin != null) {
-            val lgplDlls = listOf(
-                "avutil-60.dll",
-                "swresample-6.dll",
-                "swscale-9.dll",
-                "avcodec-62.dll",
-                "avformat-62.dll",
+            val lgplPrefixes = listOf(
+                "avutil-",
+                "swresample-",
+                "swscale-",
+                "avcodec-",
+                "avformat-",
             )
-            for (name in lgplDlls) {
-                val src = File(ffBin, name)
-                if (src.isFile) {
-                    src.copyTo(File(outDir, name), overwrite = true)
+            ffBin.listFiles()
+                ?.filter { f ->
+                    f.isFile &&
+                        f.name.endsWith(".dll", ignoreCase = true) &&
+                        lgplPrefixes.any { prefix -> f.name.startsWith(prefix, ignoreCase = true) }
                 }
-            }
+                ?.forEach { src ->
+                    src.copyTo(File(outDir, src.name), overwrite = true)
+                }
         }
     }
 }
